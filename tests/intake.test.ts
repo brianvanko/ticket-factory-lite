@@ -142,9 +142,16 @@ describe('Jira API', () => {
     [403, /may not read WEB-42/],
     [404, /not found/],
   ])('explains a %i from Jira', async (status, message) => {
-    const { c } = client({ 'GET /rest/api/3/issue/WEB-42': { status, body: { errorMessages: ['nope'] } } });
+    const { c } = client({ 'GET /rest/api/3/issue/WEB-42': { status, body: { errorMessages: ['nope'] } }, 'GET /rest/api/3/myself': { body: { accountId: 'abc' } } });
     await expect(c.issue('WEB-42', cfg)).rejects.toThrow(message);
     await expect(c.issue('WEB-42', cfg)).rejects.toBeInstanceOf(JiraError);
+  });
+
+  it('a 404 with bad credentials is reported as bad credentials: Jira Cloud answers 404 to an anonymous caller', async () => {
+    const anonymous = client({ 'GET /rest/api/3/issue/WEB-42': { status: 404, body: {} }, 'GET /rest/api/3/myself': { status: 401, body: {} } });
+    await expect(anonymous.c.issue('WEB-42', cfg)).rejects.toThrow(/rejected the credentials/);
+    const signedIn = client({ 'GET /rest/api/3/issue/WEB-42': { status: 404, body: {} }, 'GET /rest/api/3/myself': { body: { accountId: 'abc' } } });
+    await expect(signedIn.c.issue('WEB-42', cfg)).rejects.toThrow(/was not found/);
   });
 
   it('retries a server error and then reports it as an error, not as an empty ticket', async () => {

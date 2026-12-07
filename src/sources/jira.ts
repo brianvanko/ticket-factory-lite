@@ -189,10 +189,25 @@ export class JiraClient {
         c.comments = page.comments;
       }
     } catch (err) {
+      // Jira Cloud answers 404, not 401, for an issue when the credentials are wrong: it treats the caller as anonymous.
+      // So before saying "not found", ask who we are. Only a real answer there means the credentials are good.
+      if (err instanceof HttpError && err.status === 404 && !(await this.authenticated())) {
+        throw new JiraError('Jira rejected the credentials (it answered as if nobody were signed in). Check JIRA_EMAIL and JIRA_API_TOKEN.');
+      }
       this.explain(err, key);
     }
     if (raw.key !== key) throw new JiraError(`Jira returned ${raw.key} for ${key}; the issue was probably moved`);
     return raw;
+  }
+
+  private async authenticated(): Promise<boolean> {
+    try {
+      const me = await this.api.request<{ accountId?: string }>('GET', '/rest/api/3/myself');
+      return Boolean(me?.accountId);
+    } catch (err) {
+      // Only a clear "no" counts. If Jira cannot be asked at all, the original error stands.
+      return !(err instanceof HttpError && (err.status === 401 || err.status === 403));
+    }
   }
 
   /** The marker is the last line, so a person (or a later run) can tell the factory's comments apart. */

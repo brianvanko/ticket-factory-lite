@@ -6,8 +6,8 @@ Results of the last run, on 2026-12-07, macOS (arm64), Node 22.19.0, git, Docker
 
 ```sh
 npm run typecheck                                   # clean
-npm test                                            # 156 passed, 4 skipped (the Docker tests)
-TFL_DOCKER_TESTS=1 npx vitest run                   # 160 passed, 0 skipped
+npm test                                            # 157 passed, 4 skipped (the Docker tests)
+TFL_DOCKER_TESTS=1 npx vitest run                   # 161 passed, 0 skipped (last full run with Docker: 160, before one Jira test was added)
 npm run demo                                        # scripted agent: fail, repair, pass. Exit 0
 bash examples/demo.sh --verify-mode docker          # the same, with verification in containers. Exit 0
 bash examples/demo.sh --real                        # the real Claude Code CLI. Exit 0
@@ -16,11 +16,11 @@ bash examples/demo.sh --real                        # the real Claude Code CLI. 
 The two browser tests in `tests/verification.test.ts` and the lifecycle test in `tests/cli.test.ts` need a headless
 Chromium (`npx playwright-core install chromium-headless-shell`). It was installed for this run, so they ran.
 
-## Automated tests (160)
+## Automated tests (161)
 
 | File | Tests | Covers |
 |---|---|---|
-| `tests/intake.test.ts` | 20 | Manual tasks and Markdown specs; Jira normalization; Atlassian Document Format; custom fields; comments; mocked issues; Jira 401, 403, 404 and 503; a moved issue; reporting with a marker; transitions by configured name; a failing Jira never fails a run |
+| `tests/intake.test.ts` | 21 | Manual tasks and Markdown specs; Jira normalization; Atlassian Document Format; custom fields; comments; mocked issues; Jira 401, 403, 404 and 503; a moved issue; reporting with a marker; transitions by configured name; a failing Jira never fails a run |
 | `tests/config.test.ts` | 10 | Repository resolution order; authorization; ambiguous and missing mappings; profile overrides; authorized base branches; malformed registry; credential-shaped profile values; the shipped registry and profiles |
 | `tests/git.test.ts` | 22 | Every base-branch case (main and develop, main only, develop only, neither, authorized override, unauthorized override, missing override, invalid name); an unreachable remote and an HTTP 401 are errors, not "missing"; failure classification; branch naming and sanitizing; uniqueness; no push to a base branch; no reuse of a branch; six concurrent pushes; a moved base; capture ignores hooks, filters and a moved HEAD in the workspace |
 | `tests/patch.test.ts` | 13 | Protected files (seven kinds); profile overrides of the protected list; test deletion and the three test policies; script, install-hook and dependency changes; symlinks, credentials and control characters as security violations; binaries, executables, size and scope |
@@ -48,10 +48,17 @@ This confirms the flags the wrapper passes (`-p`, `--output-format stream-json`,
 `--permission-prompts none`, `--allowedTools`, `--disallowedTools`, `--max-turns`, `--json-schema`,
 `--no-session-persistence`) against CLI 2.1.330.
 
+## Read-only run against a real Jira Cloud site
+
+A dry run read a real ticket from a scratch project: the title, description, URL and project mapping came through, an
+old factory comment was left out, and a missing key and an unmapped project gave clear errors. It found one bug, now
+fixed and covered by a test: with a wrong token Jira Cloud answers 404, not 401, and the factory said "not found".
+
 ## Not tested
 
-- **No push to GitHub, no real pull request, no real Jira call.** None was authorized. The GitHub and Jira adapters are
-  tested with a fake HTTP layer only; the push itself is tested against local bare repositories.
+- **No real pull request and no Jira write.** The GitHub adapter is tested with a fake HTTP layer only; the push itself
+  is tested against local bare repositories. Jira comments, transitions, custom fields and rich text (lists, tables)
+  are tested with fakes only.
 - **The GitHub Actions workflow has never run on GitHub.** Its YAML is parsed and its input check is executed in tests.
 - **Real Claude Code inside the agent container.** That needs an `ANTHROPIC_API_KEY`, and this machine had none. The
   container, its networks and the proxy were tested with a probe; the image was built and reports Claude Code 2.1.330.
