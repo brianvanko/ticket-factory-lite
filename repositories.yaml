@@ -1,0 +1,47 @@
+# The central registry: every repository the factory may work on, and how each one is verified.
+# A repository that is not listed here cannot be chosen by a caller, a ticket or an agent.
+organization: example-company
+
+agent:
+  mode: host          # host: local development. docker: required for unattended runs (see README, Security).
+  model: sonnet
+  skills: [tdd, principle-fix-root-causes, principle-prove-it-works, diagnosing-bugs]
+
+verification:
+  mode: host
+
+limits:
+  repairAttempts: 3
+  timeoutMinutes: 90
+  # budgetUsd: 15
+
+jira:
+  # baseUrl: https://example-company.atlassian.net      (or JIRA_BASE_URL)
+  # repositoryField: customfield_10050                  a field whose value names a registry key or owner/name
+  # acceptanceCriteriaField: customfield_10040
+  # customFields: { customfield_10060: Environment }
+  maxComments: 10
+  report:
+    enabled: false
+    # Transition names as they appear on your board. Leave one out to keep the status as it is.
+    # transitions: { started: In Progress, succeeded: In Review }
+
+repositories:
+  frontend:
+    repository: example-company/frontend
+    jiraProjects: [WEB]
+    profile: nextjs
+
+  backend:
+    repository: example-company/backend
+    jiraProjects: [API]
+    profile: nestjs
+    overrides:
+      readiness:
+        url: http://localhost:8080/health
+
+  payments:
+    repository: example-company/payments
+    jiraProjects: [PAY]
+    profile: node
+    allowedBaseBranches: [main, develop, "release/*"]

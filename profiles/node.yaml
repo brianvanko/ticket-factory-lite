@@ -1,0 +1,7 @@
+# Shared profile: a Node.js library or service with npm. Repositories override what differs.
+setup:
+  - npm ci
+verification:
+  - npm run lint
+  - npm test
+testFiles: node --test

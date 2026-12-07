@@ -1,0 +1,28 @@
+{
+  "name": "ticket-factory-lite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Stateless software factory: one task, one ephemeral run, one verified draft PR.",
+  "scripts": {
+    "factory": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify": "npm run typecheck && npm test",
+    "demo": "bash examples/demo.sh"
+  },
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "playwright-core": "1.65.2",
+    "tsx": "^4.19.0",
+    "yaml": "^2.6.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.8"
+  }
+}

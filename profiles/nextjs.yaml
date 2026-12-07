@@ -1,0 +1,20 @@
+# Shared profile: a Next.js application.
+setup:
+  - npm ci
+verification:
+  - npm run lint
+  - npm run typecheck
+  - npm run build
+  - npm test
+  - name: end-to-end tests
+    run: npx playwright test
+    timeoutMinutes: 30
+    artifacts: [playwright-report, test-results]
+testFiles: npx vitest run
+start: npm run start
+readiness:
+  url: http://localhost:3000
+  timeoutSeconds: 180
+env:
+  NODE_ENV: test
+  NEXT_TELEMETRY_DISABLED: "1"

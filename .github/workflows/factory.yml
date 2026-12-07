@@ -1,0 +1,145 @@
+# One task, one workflow run, one ephemeral runner.
+#
+# Two ways in:
+#   workflow_dispatch     a person submits a task or a Jira key from the Actions tab (or `gh workflow run`)
+#   repository_dispatch   Jira Automation sends {"event_type": "factory-run", "client_payload": {"issue_key": "PROJ-123"}}
+#
+# Rules this file keeps (tests/workflow.test.ts checks them):
+#   - No `${{ }}` expression appears inside a `run:` script. Every input reaches a script through `env:`, as data.
+#   - The ticket's text is never an input. Jira Automation sends the key; the factory reads the ticket from Jira itself.
+#   - The job has no write permission of its own. Access to target repositories comes from a GitHub App token that the
+#     factory mints for exactly one repository and revokes when it ends.
+#   - The agent and the verification commands run in containers that hold none of the secrets below.
+name: factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      jira:
+        description: Jira issue key (for example PROJ-123). Leave empty for a manual task.
+        type: string
+        default: ""
+      repo:
+        description: Repository (registry key or owner/name). Required for a manual task.
+        type: string
+        default: ""
+      task:
+        description: Manual task text (used when no Jira key is given).
+        type: string
+        default: ""
+      base:
+        description: Base branch override (must be authorized for the repository).
+        type: string
+        default: ""
+      dry_run:
+        description: Resolve the task, repository and base branch only.
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [factory-run]
+
+permissions:
+  contents: read
+
+# One active run per Jira ticket. A second trigger for the same ticket waits; it then finds the open PR and stops.
+# Manual tasks never wait for each other.
+concurrency:
+  group: factory-${{ github.event.client_payload.issue_key || inputs.jira || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Untrusted values, passed as data. Scripts read them as "$NAME" and never see them as code.
+      IN_JIRA: ${{ github.event.client_payload.issue_key || inputs.jira }}
+      IN_REPO: ${{ github.event.client_payload.repository || inputs.repo }}
+      IN_BASE: ${{ github.event.client_payload.base || inputs.base }}
+      IN_TASK: ${{ inputs.task }}
+      IN_DRY_RUN: ${{ inputs.dry_run }}
+      CLAUDE_CODE_VERSION: "2.1.330"
+    steps:
+      - name: Check out the factory
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          ok() { printf '%s' "$1" | grep -Eq "$2"; }
+          if [ -n "$IN_JIRA" ]; then ok "$IN_JIRA" '^[A-Z][A-Z0-9_]{0,30}-[0-9]{1,9}$' || { echo "That is not a Jira issue key."; exit 2; }; fi
+          if [ -n "$IN_REPO" ]; then ok "$IN_REPO" '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$' || { echo "That is not a repository name."; exit 2; }; fi
+          if [ -n "$IN_BASE" ]; then ok "$IN_BASE" '^[A-Za-z0-9._/-]{1,200}$' || { echo "That is not a branch name."; exit 2; }; fi
+          if [ -z "$IN_JIRA" ] && [ -z "$IN_TASK" ]; then echo "Give a Jira key or a task."; exit 2; fi
+          if [ -z "$IN_JIRA" ] && [ -z "$IN_REPO" ]; then echo "A manual task needs a repository."; exit 2; fi
+          # A name for the artifact, built from checked values only.
+          echo "name=$(printf '%s' "${IN_JIRA:-manual}" | tr -c 'A-Za-z0-9_-' '-')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install the factory
+        run: npm ci
+
+      - name: Install Claude Code (pinned)
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
+          claude --version
+
+      # Remove this step when the organization uses an Anthropic API key instead of Amazon Bedrock.
+      # - name: Model access through Amazon Bedrock (OIDC, no stored key)
+      #   uses: aws-actions/configure-aws-credentials@v4
+      #   with:
+      #     role-to-assume: ${{ vars.FACTORY_BEDROCK_ROLE_ARN }}
+      #     aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Run the factory
+        id: factory
+        env:
+          # Model access. With an API key the agent runs in a container that never holds it (agent mode docker).
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The organization's GitHub App. The factory mints a token for the one target repository and revokes it.
+          GH_APP_ID: ${{ vars.FACTORY_GH_APP_ID }}
+          GH_APP_PRIVATE_KEY: ${{ secrets.FACTORY_GH_APP_PRIVATE_KEY }}
+          JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          FACTORY_AGENT_MODE: ${{ vars.FACTORY_AGENT_MODE || 'docker' }}
+          FACTORY_VERIFY_MODE: ${{ vars.FACTORY_VERIFY_MODE || 'docker' }}
+        run: |
+          set -uo pipefail
+          args=(run --agent-mode "$FACTORY_AGENT_MODE" --verify-mode "$FACTORY_VERIFY_MODE" --artifacts artifacts/run)
+          if [ -n "$IN_JIRA" ]; then args+=(--jira "$IN_JIRA"); else printf '%s' "$IN_TASK" > "$RUNNER_TEMP/task.md"; args+=(--spec "$RUNNER_TEMP/task.md"); fi
+          if [ -n "$IN_REPO" ]; then args+=(--repo "$IN_REPO"); fi
+          if [ -n "$IN_BASE" ]; then args+=(--base "$IN_BASE"); fi
+          if [ "$IN_DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          npm run --silent factory -- "${args[@]}"
+
+      # The report and evidence are redacted by the factory before this step sees them. Uploaded on success and on failure.
+      - name: Upload the run's artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-${{ steps.inputs.outputs.name }}-${{ github.run_id }}
+          path: artifacts/run
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Result
+        if: always()
+        env:
+          STATUS: ${{ steps.factory.outputs.status }}
+          PR_URL: ${{ steps.factory.outputs.pr_url }}
+        run: |
+          echo "status: ${STATUS:-no result}"
+          if [ -n "${PR_URL:-}" ]; then echo "draft pull request: $PR_URL"; fi

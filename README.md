@@ -1,0 +1,396 @@
+# Ticket Factory Lite
+
+One task → one ephemeral execution → one verified draft PR → terminate.
+
+A task comes in as text, a Markdown file or a Jira key. The factory clones the target repository into a temporary
+folder, has Claude Code write the change, checks the change itself, and opens a draft pull request only if every
+mandatory check passed. A person reviews and merges. Nothing is kept between runs: no database, no server, no queue.
+
+It is a small, stateless relative of [Ticket Factory](https://github.com/brianvanko/ticket-factory). What was reused,
+what was left out and why is in [DESIGN.md](DESIGN.md).
+
+## Quick start
+
+You need Node 22 or later, git, and the [Claude Code CLI](https://code.claude.com/docs) signed in or with an API key.
+
+```sh
+npm ci
+npm test                 # the factory's own tests
+npm run demo             # the whole lifecycle on a disposable repository, with a scripted agent: costs nothing
+```
+
+`npm run demo` shows a change that fails a hidden acceptance check, an automatic repair, a second full verification
+that passes, and the final report in `artifacts/demo/report.md`. `bash examples/demo.sh --real` does the same with the
+real Claude Code CLI and your own model access. The demo's browser check needs a headless Chromium once:
+`npx playwright-core install chromium-headless-shell`.
+
+## Run a task
+
+```sh
+# A task typed by hand
+npm run factory -- run --repo organization/frontend --task "Implement checkout validation"
+
+# A Markdown specification (an "Acceptance criteria" section becomes the criteria)
+npm run factory -- run --repo organization/frontend --spec ./task.md
+
+# A Jira ticket: the repository comes from the ticket's repository field or the project mapping
+npm run factory -- run --jira PROJ-123
+
+# A Jira ticket with the repository named
+npm run factory -- run --jira PROJ-123 --repo organization/frontend
+```
+
+Useful options (all of them: `npm run factory -- help`):
+
+| Option | What it does |
+|---|---|
+| `--dry-run` | Resolves the task, the repository and the base branch, prints the plan, changes nothing anywhere |
+| `--local-only` | Runs everything, but pushes nothing, opens no PR and writes nothing to Jira. The change is left in `change.diff` |
+| `--base <branch>` | Base branch override. It must be in the repository's `allowedBaseBranches` and exist on the remote |
+| `--repairs <n>` | Repair attempts after the first implementation (default 3) |
+| `--timeout <minutes>` | Limit for the whole run (default 90) |
+| `--budget <usd>` | Stops when the agent runs have cost this much, by the CLI's own estimate |
+| `--jira-mock <file or folder>` | Reads the issue from a JSON file instead of Jira, and turns Jira writes off |
+| `--agent-mode`, `--verify-mode` | `host` or `docker` (see Security) |
+
+Exit codes: `0` success, `1` verification did not pass (or time or budget ran out), `2` the request was rejected or the
+infrastructure failed, `3` the change broke a security policy.
+
+## What a run does
+
+1. Normalises the task. Manual tasks and Jira tickets become the same `Task`; the engine sees nothing else.
+2. Resolves the repository against the allowlist, then the base branch (below).
+3. Creates a temporary folder, fetches the base branch once, and makes the agent's workspace on a new branch.
+4. Installs dependencies and copies the chosen skills in.
+5. Runs Claude Code headless with explicit tool permissions and no GitHub or Jira credential.
+6. Turns the agent's work into a patch and validates it: protected files, test policy, dependencies, symlinks, secrets.
+7. Builds a clean candidate (base commit + validated patch) and runs on it, itself:
+   - **Deterministic verification**: every command of the repository's profile; the result is the exit code.
+   - **Black-box verification**: starts the application, waits for readiness, runs journeys in a real browser
+     (Playwright) and over HTTP, validates API responses against the OpenAPI document.
+   - **Hidden acceptance**: cases the agent never sees, kept outside its workspace.
+   - **Independent review**: a second Claude Code run with read-only tools, a reviewer brief and a structured verdict.
+8. If any mandatory gate failed, sends the failures back to the agent and repeats **every** gate. At most three repairs.
+9. Pushes the verified commit to `factory/<task>-<run id>` and opens a **draft** PR against the selected base.
+10. Comments on the Jira ticket if that is switched on, writes the report and evidence, deletes the temporary folder.
+
+A gate that cannot run (the application does not start, the browser is missing, the reviewer returns nothing usable) is
+reported as a failure of that gate. It is never skipped in silence and never counted as passed.
+
+## The registry
+
+`repositories.yaml` lists every repository the factory may touch. A caller, a ticket or an agent cannot choose a
+repository that is not in it.
+
+```yaml
+organization: example-company
+
+repositories:
+  frontend:
+    repository: example-company/frontend
+    jiraProjects: [WEB]
+    profile: nextjs
+  backend:
+    repository: example-company/backend
+    jiraProjects: [API]
+    profile: nestjs
+    overrides:                       # changes to the shared profile for this repository only
+      readiness: { url: http://localhost:8080/health }
+  payments:
+    repository: example-company/payments
+    jiraProjects: [PAY]
+    profile: node
+    allowedBaseBranches: [main, develop, "release/*"]
+```
+
+The repository is resolved in this order, and the result is always checked against the allowlist:
+
+1. `--repo`, as a registry key or `owner/name`.
+2. The Jira repository field (`jira.repositoryField`). A ticket that names an unauthorized repository is refused; it
+   does not fall through to step 3.
+3. The Jira project mapping (`jiraProjects`). A project mapped to two repositories is refused as ambiguous.
+
+`npm run factory -- check` validates the registry and every profile it uses.
+
+### Verification profiles
+
+Shared profiles live in `profiles/` (`nextjs`, `react`, `nestjs`, `fastify`, `node`). They are examples, not
+assumptions: a repository changes what differs under `overrides`.
+
+```yaml
+setup:
+  - npm ci
+verification:
+  - npm run lint                      # a plain command is mandatory
+  - npm run typecheck
+  - npm run build
+  - npm test
+  - name: end-to-end tests
+    run: npx playwright test
+    timeoutMinutes: 30
+    artifacts: [playwright-report, test-results]    # kept as evidence
+  - { run: npm audit --audit-level=high, mandatory: false }   # reported, does not block
+testFiles: npx vitest run             # runs named test files; needed for hidden test files
+start: npm run start
+readiness: { url: http://localhost:3000, timeoutSeconds: 180 }
+env: { NODE_ENV: test }               # synthetic values only; credential-shaped values are refused
+api: { openapi: openapi.json }        # HTTP journey responses are validated against it
+blackbox: { required: true }          # no journeys, or an app that cannot start, then fails the run
+acceptance: { required: true }        # no hidden cases for the task then fails the run
+policy:
+  testChanges: allow                  # allow | add-only | none. Deleting a test is always refused
+  allowDependencyChanges: false
+  protectedPaths: ["db/migrations/**"]
+```
+
+Profiles are read from the factory repository, never from the target repository, so the agent cannot edit them.
+
+### Onboarding a repository
+
+```sh
+npm run factory -- onboard --path ../some-checkout            # or --repo owner/name
+```
+
+It reads `package.json`, lockfiles, CI workflows, Dockerfiles, Compose files, the README, test configuration, Playwright
+configuration and OpenAPI documents, and prints a **proposed** profile with notes on what it guessed. It runs nothing,
+registers nothing and grants nothing. A person reviews the proposal, saves it under `profiles/` and adds the repository
+to the registry in a reviewed commit.
+
+## Branching
+
+The orchestrator decides the branches. Claude Code has no say and no credential to push.
+
+| Remote has | Selected base | PR target |
+|---|---|---|
+| `main` and `develop` | `main` | `main` |
+| `main` only | `main` | `main` |
+| `develop` only | `develop` | `develop` |
+| neither | the run fails | none |
+| an authorized `--base` that exists | the override | the override |
+
+- There is no fallback to `master` or to the repository's default branch.
+- Branch existence is read with `git ls-remote`. An authentication failure, a network error or a repository that cannot
+  be seen stops the run with that reason. It is never read as "the branch does not exist".
+- The exact base commit is recorded. The feature branch is `factory/PROJ-123-a8f21` or
+  `factory/manual-checkout-validation-a8f21`; the last part is a random run id, so concurrent runs never collide.
+- A push is refused unless the branch starts with `factory/`. An existing branch is never reused or overwritten.
+  Nothing is force-pushed, deleted, rebased or merged.
+- If the base branch moves during the run, the report and the PR say so. CI and the reviewer decide what to do.
+
+## Black-box journeys and hidden acceptance
+
+A journey is a JSON file: data, not code. The same format serves visible journeys and hidden acceptance cases.
+
+```json
+{
+  "name": "a signed-in user sees their order",
+  "steps": [
+    { "method": "POST", "path": "/login", "body": { "user": "test-user", "password": "test-password" },
+      "save": { "token": "session.token" }, "expect": { "status": 200 } },
+    { "path": "/orders/1", "headers": { "authorization": "Bearer {{token}}" },
+      "expect": { "status": 200, "json": { "total.currency": "USD" }, "openapi": true } },
+    { "open": "/orders/1", "expect": { "visible": ["Order 1"] } },
+    { "click": { "role": "button", "name": "Download invoice" }, "expect": { "visible": ["Invoice ready"] } }
+  ]
+}
+```
+
+| Where | What | Who sees failures |
+|---|---|---|
+| `journeys/<repo key>/*.json` | Standing black-box regression journeys | The agent gets the failure text; evidence is kept |
+| `<acceptance root>/<repo key>/_always/` | Hidden cases for every task on the repository | Counts and case numbers only |
+| `<acceptance root>/<repo key>/<TASK-ID>/` | Hidden cases for one task | Counts and case numbers only |
+
+A hidden folder holds journeys (`*.json`) and, under `overlay/`, test files in the repository's own layout. Overlay
+files are copied onto a fresh copy of the candidate after setup has run, and run by name with the profile's `testFiles`
+command; the run counts only if the test runner's own output shows the files ran. The acceptance root defaults to
+`./acceptance`; point `--acceptance` or `FACTORY_ACCEPTANCE_DIR` at a private checkout to keep the cases out of this
+repository.
+
+For a browser journey the evidence folder holds a screenshot per step, a video, a Playwright trace, the browser console
+and the network errors. Nothing is written for hidden cases. Existing end-to-end suites run as profile commands
+(`npx playwright test`), with their reports kept through `artifacts:`.
+
+## Jira
+
+Reading needs `JIRA_BASE_URL` (or `jira.baseUrl`), `JIRA_EMAIL` and `JIRA_API_TOKEN`. The factory reads the summary, the
+description, the configured acceptance-criteria and custom fields, and the latest comments from the REST API, and
+converts Atlassian Document Format to text. Whatever triggered the run only named the key.
+
+```yaml
+jira:
+  baseUrl: https://example-company.atlassian.net
+  repositoryField: customfield_10050
+  acceptanceCriteriaField: customfield_10040
+  customFields: { customfield_10060: Environment }
+  maxComments: 10
+  report:
+    enabled: true
+    transitions: { started: In Progress, succeeded: In Review }   # your board's names; nothing is built in
+```
+
+With `report.enabled`, the factory comments when a run starts and when it ends (the draft PR link, a verification
+summary, the artifacts link, or the failure) and applies the configured transitions. A transition name that does not
+exist on the issue is a warning. Jira writes are off in a dry run, in a local-only run and with a mocked issue.
+
+For local work without Jira: `npm run factory -- run --jira WEB-123 --jira-mock examples/jira --dry-run`.
+
+### Triggering from Jira Automation
+
+No webhook server is needed. Create an Automation rule ("when an issue transitions to Ready for factory", or a manual
+trigger) with a **Send web request** action:
+
+- URL: `https://api.github.com/repos/<org>/<factory-repo>/dispatches`
+- Method: `POST`. Headers: `Accept: application/vnd.github+json`, `Authorization: Bearer <token>`
+- Body: `{"event_type": "factory-run", "client_payload": {"issue_key": "{{issue.key}}"}}`
+
+The token is a fine-grained token or App token limited to the factory repository, with `Contents: read and write` (the
+permission `repository_dispatch` needs). Only the key travels; the ticket's text is read from Jira by the factory.
+The workflow's concurrency group allows one active run per ticket, and a run that finds an open `factory/<KEY>-*` pull
+request stops as a duplicate (`--allow-duplicate` overrides).
+
+## GitHub Actions
+
+`.github/workflows/factory.yml` is the one central workflow. Target repositories install nothing.
+
+- `workflow_dispatch`: a person submits a Jira key or a task from the Actions tab, or
+  `gh workflow run factory.yml -f repo=frontend -f task="Implement checkout validation"`.
+- `repository_dispatch` (`factory-run`): Jira Automation, as above.
+- One task is one workflow run on a fresh `ubuntu-latest` runner. Runs for different tickets go in parallel.
+- Run history is the Actions log. Evidence is the uploaded artifact (redacted, kept 14 days, uploaded on failure too).
+
+Set up once, in the factory repository:
+
+| Kind | Name | Value |
+|---|---|---|
+| Variable | `FACTORY_GH_APP_ID` | The GitHub App's id |
+| Secret | `FACTORY_GH_APP_PRIVATE_KEY` | The App's private key (PEM) |
+| Secret | `ANTHROPIC_API_KEY` | A key from a workspace with a spend limit (or use Bedrock, below) |
+| Variable | `JIRA_BASE_URL` | `https://<site>.atlassian.net` |
+| Secrets | `JIRA_EMAIL`, `JIRA_API_TOKEN` | The factory's Jira account |
+| Variable (optional) | `FACTORY_AGENT_MODE`, `FACTORY_VERIFY_MODE` | `docker` by default in the workflow |
+
+**The GitHub App.** Create an organization-owned App with repository permissions `Contents: Read and write` and
+`Pull requests: Read and write`, nothing else, no webhook. Install it on the repositories in the registry only. For each
+run the factory signs a short-lived app token, asks for an installation token limited to the **one** target repository
+with those two permissions, uses it for the fetch, the push and the PR, and revokes it at the end. Add a ruleset on each
+target repository that lets the App create only `factory/**` branches, and keep branch protection and required checks
+on `main` and `develop`: the factory enforces the same rule, but the server is the one that counts.
+
+**Model access.** `ANTHROPIC_API_KEY` works in both modes. For Amazon Bedrock, uncomment the
+`aws-actions/configure-aws-credentials` step, set `CLAUDE_CODE_USE_BEDROCK=1` and `AWS_REGION`, and run the agent in
+`host` mode (see Limitations). Use only model access your organization has approved for proprietary code.
+
+**Harness CI or another runner.** The CLI is the whole interface: a pipeline step that has Node 22, git, Docker and the
+Claude Code CLI runs `npm ci && npm run factory -- run --jira "$ISSUE_KEY"` with the same environment variables. It
+writes `status`, `pr_url` and `artifacts_dir` to `$GITHUB_OUTPUT` when that is set, and always writes
+`<artifacts>/report.json`; a Harness step reads that file. Nothing in `src/` knows about GitHub Actions except those two
+optional output files. Pass untrusted values as environment variables, as the workflow does.
+
+## Local use and authentication
+
+| Model access | How |
+|---|---|
+| A signed-in Claude Code session | Nothing to set. The CLI uses its own login. The factory never reads or stores that login. Check that your plan's terms and your organization allow it for this code. |
+| Anthropic API key | `ANTHROPIC_API_KEY` |
+| Claude Code OAuth token for CI | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) |
+| Amazon Bedrock | `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION`, and AWS credentials or `AWS_BEARER_TOKEN_BEDROCK` |
+
+| GitHub access | How |
+|---|---|
+| Organization GitHub App | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` |
+| A token | `FACTORY_GITHUB_TOKEN` |
+| Your own `gh` login, for disposable development repositories | `--github-auth gh` |
+| None | Enough for `--dry-run` on public repositories and for `--local-only` |
+
+The ambient `GITHUB_TOKEN` is never used.
+
+## Security
+
+Everything that comes from outside is treated as untrusted: task text, Jira comments, repository instructions,
+dependency install scripts, test output, application responses, and the agent's own output.
+
+| Control | How it is done |
+|---|---|
+| Repository allowlist | `repositories.yaml`; every resolution path ends in an allowlist lookup |
+| Least-privilege GitHub access | A GitHub App token for one repository, `contents` and `pull_requests` only, revoked at the end |
+| Least-privilege Jira access | A Jira account with browse, comment and transition permission on the mapped projects |
+| Credential separation | The agent's environment is an allowlist: model access and nothing else. Git credentials travel only in the environment of the orchestrator's own git calls. Verification commands get an allowlisted environment plus the profile's synthetic values, and a profile value that looks like a real credential is refused. |
+| Protected verification policy | Profiles, journeys and hidden cases live outside the workspace. A change to CI, build, lint, type-check or test-runner configuration, to an existing `package.json` script, to dependencies, or a deleted test is refused before anything runs. |
+| The patch is data | The agent's work is captured without reading its `.git` folder (no hooks, no filters), validated, and re-applied to a clean clone. The verified commit object is what gets pushed. |
+| Secret redaction | Added lines are screened for credentials (a hit ends the run). Logs, the report, the PR body and Jira comments are redacted, and the artifacts folder is redacted again before upload. |
+| Hidden acceptance | Counts and case numbers only reach logs, reports, the PR and the agent |
+| Limits | A turn limit and timeout per agent run, a timeout per command, a deadline for the whole run, an optional budget |
+| Concurrency | One temporary folder and one branch per run; one active run per Jira ticket in Actions |
+| Cleanup | The run folder is deleted on every path out; containers, networks and the App token are removed in `finally` |
+| Artifact retention | 14 days in the workflow; change `retention-days` to match your policy |
+
+### The boundary you need before unattended runs on proprietary code
+
+A temporary folder is not a sandbox, and a GitHub Actions runner does not separate the agent from secrets in its own
+job. There are two modes:
+
+**`host`** (the default in `repositories.yaml`, for local development). Claude Code and the verification commands run as
+child processes with a reduced environment. Permission checks stay on: the agent gets an explicit tool list, and
+anything else is denied. But it can run shell commands as you, so it can read what you can read, including files
+outside the workspace, the hidden acceptance cases if they are on the same disk, and the model credential it runs with.
+Use it on your own machine, on repositories and tickets you trust. In this mode Claude Code also loads your own
+`~/.claude` settings and the target repository's `.claude/settings.json`, including any hooks they define.
+
+**`docker`** (what the workflow uses). Required before unattended runs:
+
+- The agent runs in a container with a read-only root, all capabilities dropped, no new privileges, no Docker socket,
+  and one mount: its workspace. The reviewer's copy is mounted read-only.
+- Its only network is internal. Two sidecars that live for the run are reachable: a model proxy, which holds the API
+  key and accepts only this run's random token for the Messages API, and a registry allowlist (`docker/egress/squid.conf`).
+  The container never holds the model key, a GitHub token or a Jira token.
+- Verification commands, the application and the journey runner run in a second throwaway container that holds a copy
+  of the candidate and no mount. Hidden test files are copied in only after the container is taken off the network.
+- The orchestrator, which holds the GitHub and Jira credentials, runs outside both containers.
+
+Also do the following, which no code here can do for you: restrict the GitHub App with a ruleset to `factory/**`; keep
+required reviews and required CI on base branches; give the factory's Jira account no admin rights; use a model key
+with a spend limit; never put production credentials in a profile's `env` or in a target repository's test setup.
+
+## Limitations
+
+- `docker` agent mode supports an Anthropic API key only. Bedrock, Vertex and a signed-in session work in `host` mode.
+  A Bedrock-signing proxy exists in Ticket Factory and was not carried over.
+- In `host` verification mode hidden test files run with the network attached (the report says so), and the hidden
+  cases are on the same disk as the agent.
+- One repository per task. No multi-repository coordination.
+- Black-box verification starts one application with one command. An application that needs a database or other
+  services must bring them up in its `start` command with test data.
+- The budget uses the CLI's own cost estimate, which can overshoot by one response.
+- The onboarding command understands Node.js projects best; for others it says so and leaves the commands to you.
+- In Actions, the two images are built on each fresh runner (a few minutes). Publish them to your registry and set
+  `agent.image` and `verification.image` to avoid that.
+- Duplicate detection looks at open pull requests whose branch starts with `factory/<KEY>-`. A run that failed left no
+  pull request, so the same ticket can be run again.
+
+## Layout
+
+```
+src/cli.ts                    command line
+src/factory.ts                the engine: lifecycle and repair loop
+src/config.ts                 registry, profiles, repository resolution
+src/git.ts                    branch selection, capture, candidate, create-only push
+src/patch.ts                  validation of the agent's change
+src/claude.ts                 Claude Code wrapper (host)
+src/sandbox.ts                Claude Code in a container, with the per-run proxies
+src/github.ts                 GitHub App token, draft PR
+src/sources/                  manual.ts, jira.ts
+src/verification/             runner, bench, journeys, browser, api, acceptance, reviewer
+src/report.ts                 report, PR body, ticket comment, redaction of artifacts
+agents/                       coder and reviewer briefs
+skills/                       centrally maintained skills
+profiles/                     shared verification profiles
+journeys/, acceptance/        black-box journeys and hidden cases, per repository
+docker/                       agent image, verification image, model proxy, egress allowlist
+examples/                     sample application, scripted agent, demo, mocked Jira issue
+tests/                        the factory's own tests
+```
+
+## What was tested
+
+The commands, the actual results of the last run, and what was not tested are in [TESTING.md](TESTING.md).

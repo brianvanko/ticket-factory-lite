@@ -1,0 +1,15 @@
+# Shared profile: a Fastify API.
+setup:
+  - npm ci
+verification:
+  - npm run lint
+  - npm run typecheck
+  - npm test
+testFiles: node --test
+start: npm start
+readiness:
+  url: http://localhost:3000/health
+env:
+  NODE_ENV: test
+api:
+  openapi: openapi.json

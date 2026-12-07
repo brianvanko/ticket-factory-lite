@@ -1,0 +1,7 @@
+{
+  "name": "the API answers and a normal cart can be bought",
+  "steps": [
+    { "path": "/health", "expect": { "status": 200, "json": { "status": "ok" }, "openapi": true } },
+    { "method": "POST", "path": "/checkout", "body": { "items": [{ "sku": "tea", "priceCents": 450, "quantity": 2 }] }, "expect": { "status": 200, "json": { "totalCents": 900 }, "openapi": true } }
+  ]
+}

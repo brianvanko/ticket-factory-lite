@@ -1,0 +1,63 @@
+# What was tested
+
+Results of the last run, on 2026-12-07, macOS (arm64), Node 22.19.0, git, Docker 20.10.11, Claude Code 2.1.330.
+
+## Commands
+
+```sh
+npm run typecheck                                   # clean
+npm test                                            # 156 passed, 4 skipped (the Docker tests)
+TFL_DOCKER_TESTS=1 npx vitest run                   # 160 passed, 0 skipped
+npm run demo                                        # scripted agent: fail, repair, pass. Exit 0
+bash examples/demo.sh --verify-mode docker          # the same, with verification in containers. Exit 0
+bash examples/demo.sh --real                        # the real Claude Code CLI. Exit 0
+```
+
+The two browser tests in `tests/verification.test.ts` and the lifecycle test in `tests/cli.test.ts` need a headless
+Chromium (`npx playwright-core install chromium-headless-shell`). It was installed for this run, so they ran.
+
+## Automated tests (160)
+
+| File | Tests | Covers |
+|---|---|---|
+| `tests/intake.test.ts` | 20 | Manual tasks and Markdown specs; Jira normalization; Atlassian Document Format; custom fields; comments; mocked issues; Jira 401, 403, 404 and 503; a moved issue; reporting with a marker; transitions by configured name; a failing Jira never fails a run |
+| `tests/config.test.ts` | 10 | Repository resolution order; authorization; ambiguous and missing mappings; profile overrides; authorized base branches; malformed registry; credential-shaped profile values; the shipped registry and profiles |
+| `tests/git.test.ts` | 22 | Every base-branch case (main and develop, main only, develop only, neither, authorized override, unauthorized override, missing override, invalid name); an unreachable remote and an HTTP 401 are errors, not "missing"; failure classification; branch naming and sanitizing; uniqueness; no push to a base branch; no reuse of a branch; six concurrent pushes; a moved base; capture ignores hooks, filters and a moved HEAD in the workspace |
+| `tests/patch.test.ts` | 13 | Protected files (seven kinds); profile overrides of the protected list; test deletion and the three test policies; script, install-hook and dependency changes; symlinks, credentials and control characters as security violations; binaries, executables, size and scope |
+| `tests/claude.test.ts` | 15 | The exact CLI arguments; permission checks never off; the agent environment holds no GitHub, Jira or other secret (also checked from inside a child process); container arguments; result parsing; turn-limit and budget results; a crash; a missing binary; timeout with process-group kill; cancellation; the model proxy against a fake upstream |
+| `tests/verification.test.ts` | 23 | Exit codes, logs, durations; commands that cannot start or time out; no orchestrator credential in a command's environment; artifacts; application start and readiness; HTTP journeys; OpenAPI validation; sign-in with test credentials; an application that does not start; **a real browser** with screenshots, video, trace, console and network logs; hidden test files that fail on broken code and pass on fixed code; a test command that runs nothing does not pass; sealed results carry counts only; review validation |
+| `tests/factory.test.ts` | 27 | The whole engine on disposable repositories with a scripted agent: success with a real push and a draft PR on the selected base; develop and override; rejection before any work; repair after a failed command; retry exhaustion; reviewer-requested changes; an unusable review; a protected file; a security violation; optional commands; run timeout; a command that outlives the run; budget; an agent that cannot run; setup failing on base; local-only; dry run; duplicate PR; tracker reporting; a base that moved; four concurrent runs; two runs of one ticket; files outside the change cannot affect verification; hidden acceptance failing, never passing, and required but missing |
+| `tests/github.test.ts` | 8 | GitHub App JWT (signature verified); an installation token for one repository with two permissions, revoked; credential order, and that the ambient `GITHUB_TOKEN` is never used; a draft PR with redaction; a PR on the wrong base is refused; no second PR after a lost answer; pagination of the duplicate check |
+| `tests/misc.test.ts` | 13 | Redaction of text and of the artifacts folder; workspace creation and safe deletion; skill sanitizing and refusal; onboarding proposals; the workflow file: no expression inside a script, triggers, concurrency, permissions, artifact upload on failure, and its input check run against injection strings |
+| `tests/cli.test.ts` | 5 | The real CLI as a child process: help and bad input; `check`; a mocked Jira ticket in a dry run; docker mode without a key is refused first; the full lifecycle through the real Claude wrapper with the scripted binary (fail, repair, pass, one HTTP and one browser journey, artifacts) |
+| `tests/docker.test.ts` | 4 | Against real Docker: verification in a container with no mount and no credentials; application start with HTTP and browser journeys in the container; hidden tests off the network, and hidden journeys unreadable by the candidate's user; the agent sandbox with a probe in place of Claude Code (no route to the internet or the host, proxy accepts only its token and only the Messages API, no Docker socket, read-only root, read-only reviewer mount, everything removed afterwards) |
+
+Claude Code, GitHub and Jira are replaced by fakes in these tests. Git is real: every branching test uses disposable
+repositories.
+
+## Runs with the real Claude Code CLI
+
+One run, `bash examples/demo.sh --real`, host mode, a signed-in local session, model `sonnet`, local-only:
+
+- The agent finished in 4 turns and 16.7 s. It changed `src/cart.js` and `test/cart.test.js`.
+- Every gate passed in round 0: 2 commands, 2 journeys (one in a browser), 3 of 3 hidden cases, and a review.
+- The reviewer was a real second run with `--json-schema`; it approved, cited `verify:1` and `verify:2`, and added one
+  informational finding. Total cost by the CLI's estimate: $0.31. Total time: 30.7 s.
+
+This confirms the flags the wrapper passes (`-p`, `--output-format stream-json`, `--permission-mode`,
+`--permission-prompts none`, `--allowedTools`, `--disallowedTools`, `--max-turns`, `--json-schema`,
+`--no-session-persistence`) against CLI 2.1.330.
+
+## Not tested
+
+- **No push to GitHub, no real pull request, no real Jira call.** None was authorized. The GitHub and Jira adapters are
+  tested with a fake HTTP layer only; the push itself is tested against local bare repositories.
+- **The GitHub Actions workflow has never run on GitHub.** Its YAML is parsed and its input check is executed in tests.
+- **Real Claude Code inside the agent container.** That needs an `ANTHROPIC_API_KEY`, and this machine had none. The
+  container, its networks and the proxy were tested with a probe; the image was built and reports Claude Code 2.1.330.
+- **A real repair driven by the real model.** The one real run passed first time. The repair loop is tested with the
+  scripted agent.
+- Amazon Bedrock, the `CLAUDE_CODE_OAUTH_TOKEN` path, GitHub Enterprise, and a Linux host. The squid registry
+  allowlist was started but no package install was made through it.
+- The shared profiles (`nextjs`, `react`, `nestjs`, `fastify`, `node`) are validated as configuration; no real
+  application of those kinds was run through them.

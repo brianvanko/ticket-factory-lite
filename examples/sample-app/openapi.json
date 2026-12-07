@@ -1,0 +1,16 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Sample shop", "version": "1.0.0" },
+  "paths": {
+    "/health": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "object", "required": ["status"], "properties": { "status": { "type": "string" } } } } } } } } },
+    "/checkout": {
+      "post": {
+        "responses": {
+          "200": { "description": "placed", "content": { "application/json": { "schema": { "type": "object", "required": ["totalCents"], "additionalProperties": false, "properties": { "totalCents": { "type": "integer", "minimum": 0 } } } } } },
+          "400": { "description": "refused", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Refusal" } } } }
+        }
+      }
+    }
+  },
+  "components": { "schemas": { "Refusal": { "type": "object", "required": ["errors"], "properties": { "errors": { "type": "array", "minItems": 1, "items": { "type": "string" } } } } } }
+}

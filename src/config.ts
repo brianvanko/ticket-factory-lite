@@ -1,0 +1,204 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { parse } from 'yaml';
+import { z } from 'zod';
+import { matchesAny } from './util/glob.js';
+
+/** The common task model. Manual tasks and Jira tickets both become one of these, and the engine sees nothing else. */
+export interface Task {
+  /** `PROJ-123` for Jira, `manual-<slug>` otherwise. Safe for branch names and folder names. */
+  id: string;
+  source: 'manual' | 'jira';
+  title: string;
+  description: string;
+  acceptanceCriteria: string[];
+  /** Untrusted context: recent comments on the ticket. */
+  comments: { author: string; created: string; text: string }[];
+  /** Configured custom fields, by display name. */
+  fields: Record<string, string>;
+  url?: string;
+  /** Jira project key, for the project-to-repository mapping. */
+  projectKey?: string;
+  /** Value of the configured Jira repository field, if any. */
+  repositoryHint?: string;
+}
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigError';
+  }
+}
+
+const CommandSchema = z.union([
+  z.string().min(1),
+  z.object({
+    name: z.string().optional(),
+    run: z.string().min(1),
+    /** A failed optional command is reported and does not block the PR. Default: mandatory. */
+    mandatory: z.boolean().default(true),
+    timeoutMinutes: z.number().positive().optional(),
+    /** Folders or files (relative to the repository) to keep as evidence, for example `playwright-report`. */
+    artifacts: z.array(z.string()).default([]),
+  }).strict(),
+]);
+
+const ProfileSchema = z.object({
+  /** Docker image for verification in `docker` mode. Default: the factory's own image (Node and Chromium). */
+  image: z.string().optional(),
+  setup: z.array(z.string()).default([]),
+  verification: z.array(CommandSchema).default([]),
+  /** Runs named test files, for hidden acceptance tests: the file list is appended. */
+  testFiles: z.string().optional(),
+  start: z.string().optional(),
+  readiness: z.object({ url: z.string().url(), timeoutSeconds: z.number().positive().default(120) }).strict().optional(),
+  /** Where journeys send requests. Default: the origin of `readiness.url`. */
+  baseUrl: z.string().url().optional(),
+  /** Synthetic values only. A name or value that looks like a real credential is refused. */
+  env: z.record(z.string()).default({}),
+  api: z.object({ openapi: z.string() }).strict().optional(),
+  blackbox: z.object({ required: z.boolean().default(false) }).strict().default({}),
+  acceptance: z.object({ required: z.boolean().default(false) }).strict().default({}),
+  review: z.object({ required: z.boolean().default(true) }).strict().default({}),
+  commandTimeoutMinutes: z.number().positive().default(20),
+  policy: z.object({
+    /** Extra protected paths, added to the built-in list. */
+    protectedPaths: z.array(z.string()).default([]),
+    /** Removes entries from the built-in protected list, for a repository where the task may touch them. */
+    unprotectedPaths: z.array(z.string()).default([]),
+    allowedPaths: z.array(z.string()).default(['**']),
+    testPaths: z.array(z.string()).optional(),
+    /** `allow`: add and change tests, never delete. `add-only`: new test files only. `none`: no test file may change. */
+    testChanges: z.enum(['allow', 'add-only', 'none']).default('allow'),
+    allowDependencyChanges: z.boolean().default(false),
+    maxPatchBytes: z.number().positive().default(1_000_000),
+    maxFiles: z.number().positive().default(60),
+  }).strict().default({}),
+}).strict();
+export type Profile = z.infer<typeof ProfileSchema>;
+export type ProfileCommand = { name: string; run: string; mandatory: boolean; timeoutMinutes?: number; artifacts: string[] };
+
+const RepoSchema = z.object({
+  repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'expected owner/name'),
+  /** Any git URL or local path, for disposable test repositories and GitHub Enterprise. Default: github.com. */
+  url: z.string().optional(),
+  jiraProjects: z.array(z.string()).default([]),
+  profile: z.string(),
+  /** Branches an explicit `--base` may name. Globs. */
+  allowedBaseBranches: z.array(z.string()).default(['main', 'develop']),
+  /** Changes to the shared profile for this repository only. */
+  overrides: z.record(z.unknown()).default({}),
+}).strict();
+export type RepoEntry = z.infer<typeof RepoSchema> & { key: string };
+
+const RegistrySchema = z.object({
+  organization: z.string(),
+  github: z.object({ apiUrl: z.string().url().default('https://api.github.com'), gitUrl: z.string().url().default('https://github.com') }).strict().default({}),
+  agent: z.object({
+    mode: z.enum(['host', 'docker']).default('host'),
+    model: z.string().default('sonnet'),
+    reviewModel: z.string().optional(),
+    maxTurns: z.number().int().positive().default(80),
+    timeoutMinutes: z.number().positive().default(30),
+    /** Skills from `skills/` offered to the coder, by folder name. The reviewer never gets any. */
+    skills: z.array(z.string()).default([]),
+    image: z.string().default('tfl-agent:1'),
+    /** Registries the agent container may reach in `docker` mode are listed in docker/egress/squid.conf. */
+    memory: z.string().default('4g'),
+  }).strict().default({}),
+  verification: z.object({ mode: z.enum(['host', 'docker']).default('host'), image: z.string().default('tfl-verify:1'), memory: z.string().default('4g') }).strict().default({}),
+  limits: z.object({
+    repairAttempts: z.number().int().min(0).default(3),
+    timeoutMinutes: z.number().positive().default(90),
+    budgetUsd: z.number().positive().optional(),
+  }).strict().default({}),
+  jira: z.object({
+    baseUrl: z.string().url().optional(),
+    /** Custom field id that names the repository (a registry key or `owner/name`). */
+    repositoryField: z.string().optional(),
+    acceptanceCriteriaField: z.string().optional(),
+    /** Other custom fields to read: field id to the name shown to the agent. */
+    customFields: z.record(z.string()).default({}),
+    maxComments: z.number().int().min(0).default(10),
+    report: z.object({
+      enabled: z.boolean().default(false),
+      /** Transition names, looked up on the issue at run time. Leave one out to keep the status as it is. */
+      transitions: z.object({ started: z.string().optional(), succeeded: z.string().optional(), failed: z.string().optional() }).strict().default({}),
+    }).strict().default({}),
+  }).strict().default({}),
+  repositories: z.record(z.string().regex(/^[a-z0-9][a-z0-9._-]*$/, 'repository keys are lower-case letters, digits, dot, dash, underscore'), RepoSchema),
+}).strict();
+export type Registry = z.infer<typeof RegistrySchema>;
+
+export interface FactoryConfig {
+  /** The central factory repository: where profiles, skills, agents, journeys and acceptance cases live. */
+  root: string;
+  registry: Registry;
+}
+
+const describe = (err: z.ZodError): string => err.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
+
+export function loadConfig(file?: string): FactoryConfig {
+  const path = resolve(file ?? process.env.FACTORY_CONFIG ?? 'repositories.yaml');
+  if (!existsSync(path)) throw new ConfigError(`no repository registry at ${path} (pass --config or set FACTORY_CONFIG)`);
+  const parsed = RegistrySchema.safeParse(parse(readFileSync(path, 'utf8')));
+  if (!parsed.success) throw new ConfigError(`${path}: ${describe(parsed.error)}`);
+  return { root: dirname(path), registry: parsed.data };
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Objects merge key by key. Anything else in the override, lists included, replaces the shared value. */
+export function deepMerge(base: unknown, over: unknown): unknown {
+  if (!isObject(base) || !isObject(over)) return over === undefined ? base : over;
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(over)) out[k] = deepMerge(base[k], v);
+  return out;
+}
+
+/** The shared profile with the repository's overrides applied. */
+export function loadProfile(config: FactoryConfig, repo: RepoEntry): Profile {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(repo.profile)) throw new ConfigError(`${repo.key}: "${repo.profile}" is not a profile name`);
+  const file = join(config.root, 'profiles', `${repo.profile}.yaml`);
+  if (!existsSync(file)) throw new ConfigError(`${repo.key}: profile "${repo.profile}" not found at ${file}`);
+  const parsed = ProfileSchema.safeParse(deepMerge(parse(readFileSync(file, 'utf8')) ?? {}, repo.overrides));
+  if (!parsed.success) throw new ConfigError(`profile ${repo.profile} for ${repo.key}: ${describe(parsed.error)}`);
+  return parsed.data;
+}
+
+export function profileCommands(profile: Profile): ProfileCommand[] {
+  return profile.verification.map((c, i) => (typeof c === 'string' ? { name: c, run: c, mandatory: true, artifacts: [] } : { ...c, name: c.name ?? c.run ?? `command ${i + 1}`, mandatory: c.mandatory ?? true, artifacts: c.artifacts ?? [] }));
+}
+
+export type RepoSource = 'explicit' | 'jira-field' | 'jira-project';
+
+/**
+ * Picks the repository for a task: the caller's choice, then the ticket's repository field, then the project mapping.
+ * Whatever names it, the result is always an entry of the registry. Nothing outside the allowlist can come back.
+ */
+export function resolveRepository(registry: Registry, task: Pick<Task, 'id' | 'projectKey' | 'repositoryHint'>, explicit?: string): { repo: RepoEntry; via: RepoSource } {
+  const entries: RepoEntry[] = Object.entries(registry.repositories).map(([key, r]) => ({ ...r, key }));
+  const byName = (name: string, what: string): RepoEntry => {
+    const n = name.trim();
+    const hits = entries.filter((e) => e.key === n || e.repository.toLowerCase() === n.toLowerCase());
+    if (hits.length === 1) return hits[0]!;
+    if (hits.length > 1) throw new ConfigError(`${what} "${n}" matches more than one registry entry (${hits.map((h) => h.key).join(', ')})`);
+    throw new ConfigError(`${what} "${n}" is not an authorized repository. Authorized: ${entries.map((e) => `${e.key} (${e.repository})`).join(', ') || 'none'}`);
+  };
+  if (explicit) return { repo: byName(explicit, 'repository'), via: 'explicit' };
+  // A ticket that names a repository must name an authorized one. It never falls through to the project mapping.
+  if (task.repositoryHint) return { repo: byName(task.repositoryHint, `the ticket's repository field value`), via: 'jira-field' };
+  if (task.projectKey) {
+    const hits = entries.filter((e) => e.jiraProjects.includes(task.projectKey!));
+    if (hits.length === 1) return { repo: hits[0]!, via: 'jira-project' };
+    if (hits.length > 1) throw new ConfigError(`Jira project ${task.projectKey} maps to more than one repository (${hits.map((h) => h.key).join(', ')}). Pass --repo, or set the ticket's repository field.`);
+    throw new ConfigError(`Jira project ${task.projectKey} is not mapped to a repository. Pass --repo, or add it to jiraProjects in the registry.`);
+  }
+  throw new ConfigError('no repository given: pass --repo <key or owner/name>');
+}
+
+export const baseBranchAllowed = (repo: RepoEntry, branch: string): boolean => matchesAny(branch, repo.allowedBaseBranches);
+
+export function remoteUrl(registry: Registry, repo: RepoEntry): string {
+  return repo.url ?? `${registry.github.gitUrl.replace(/\/$/, '')}/${repo.repository}.git`;
+}

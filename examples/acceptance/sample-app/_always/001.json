@@ -1,0 +1,6 @@
+{
+  "name": "an empty cart is refused",
+  "steps": [
+    { "method": "POST", "path": "/checkout", "body": { "items": [] }, "expect": { "status": 400, "bodyContains": ["the cart is empty"], "openapi": true } }
+  ]
+}

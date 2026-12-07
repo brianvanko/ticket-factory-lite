@@ -1,0 +1,18 @@
+# Shared profile: a NestJS API.
+setup:
+  - npm ci
+verification:
+  - npm run lint
+  - npm run build
+  - npm test
+  - name: integration tests
+    run: npm run test:e2e
+    timeoutMinutes: 30
+testFiles: npx jest
+start: npm run start:prod
+readiness:
+  url: http://localhost:3000/health
+env:
+  NODE_ENV: test
+api:
+  openapi: openapi.json

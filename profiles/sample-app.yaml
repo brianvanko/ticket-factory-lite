@@ -1,0 +1,15 @@
+# Profile of the sample application in examples/sample-app. It has no dependencies, so setup is quick.
+setup:
+  - npm install --no-audit --no-fund
+verification:
+  - npm run lint
+  - npm test
+testFiles: node --test
+start: npm start
+readiness:
+  url: http://localhost:4319/health
+  timeoutSeconds: 30
+env:
+  PORT: "4319"
+api:
+  openapi: openapi.json

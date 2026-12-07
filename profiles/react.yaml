@@ -1,0 +1,14 @@
+# Shared profile: a React single-page application built with Vite.
+setup:
+  - npm ci
+verification:
+  - npm run lint
+  - npm run typecheck
+  - npm run build
+  - npm test
+testFiles: npx vitest run
+start: npm run preview -- --port 4173 --strictPort
+readiness:
+  url: http://localhost:4173
+env:
+  NODE_ENV: test

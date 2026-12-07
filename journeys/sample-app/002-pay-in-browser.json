@@ -1,0 +1,7 @@
+{
+  "name": "a visitor opens the shop and pays for one tea",
+  "steps": [
+    { "open": "/", "expect": { "status": 200, "visible": ["Checkout"] } },
+    { "click": { "role": "button", "name": "Pay" }, "expect": { "visible": ["Order placed: 450 cents"], "notVisible": ["Cannot check out"] } }
+  ]
+}

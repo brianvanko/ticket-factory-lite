@@ -1,0 +1,22 @@
+{
+  "key": "WEB-123",
+  "fields": {
+    "summary": "Checkout accepts carts that cannot be bought",
+    "project": { "key": "WEB" },
+    "issuetype": { "name": "Bug" },
+    "labels": ["checkout"],
+    "description": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        { "type": "paragraph", "content": [{ "type": "text", "text": "POST /checkout accepts any cart. validateCheckout in src/cart.js must refuse a cart that cannot be bought." }] },
+        { "type": "heading", "attrs": { "level": 2 }, "content": [{ "type": "text", "text": "Acceptance criteria" }] },
+        { "type": "bulletList", "content": [
+          { "type": "listItem", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "An empty cart is refused with the error \"the cart is empty\"." }] }] },
+          { "type": "listItem", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "A quantity that is not a positive whole number is refused with the error \"quantity must be a positive whole number\"." }] }] }
+        ] }
+      ]
+    },
+    "comment": { "total": 1, "comments": [{ "author": { "displayName": "Dana" }, "created": "2026-12-01T10:00:00.000+0000", "body": { "type": "doc", "version": 1, "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Seen in the staging logs twice this week." }] }] } }] }
+  }
+}

@@ -1,0 +1,202 @@
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { assertPushable, BranchError, buildCandidate, capturePatch, changedPaths, classifyRemoteFailure, cloneAt, featureBranch, fetchBase, newRunId, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, slug } from '../src/git.js';
+import { advance, cleanupTemps, makeRemote, sh, tempDir } from './helpers.js';
+
+afterEach(cleanupTemps);
+const allow = (list: string[]) => (b: string) => list.includes(b);
+
+describe('base branch selection', () => {
+  it.each([
+    [['main', 'develop'], 'main', 'main exists'],
+    [['main'], 'main', 'main exists'],
+    [['develop'], 'develop', 'develop exists (no main)'],
+    [['develop', 'master', 'main'], 'main', 'main exists'],
+  ])('branches %j select %s', async (branches, expected, reason) => {
+    const remote = makeRemote(branches);
+    const base = await selectBaseBranch({ url: remote.url, isAllowed: allow(['main', 'develop']) });
+    expect(base).toEqual({ branch: expected, sha: remote.sha, reason });
+  });
+
+  it('fails when neither main nor develop exists: no fallback to master or to the default branch', async () => {
+    const remote = makeRemote(['master', 'trunk']);
+    await expect(selectBaseBranch({ url: remote.url, isAllowed: allow(['main', 'develop']) })).rejects.toThrow(/neither a main nor a develop/);
+    await expect(selectBaseBranch({ url: remote.url, isAllowed: allow(['main', 'develop']) })).rejects.toBeInstanceOf(BranchError);
+  });
+
+  it('an authorized explicit override wins over main', async () => {
+    const remote = makeRemote(['main', 'develop', 'release/1']);
+    expect((await selectBaseBranch({ url: remote.url, override: 'develop', isAllowed: allow(['main', 'develop']) })).branch).toBe('develop');
+    expect(await selectBaseBranch({ url: remote.url, override: 'release/1', isAllowed: allow(['release/1']) })).toMatchObject({ branch: 'release/1', reason: 'explicit override' });
+  });
+
+  it('refuses an override that is not authorized, even though the branch exists', async () => {
+    const remote = makeRemote(['main', 'master']);
+    await expect(selectBaseBranch({ url: remote.url, override: 'master', isAllowed: allow(['main', 'develop']) })).rejects.toThrow(/not authorized/);
+  });
+
+  it('refuses an authorized override that does not exist on the remote, without falling back to main', async () => {
+    const remote = makeRemote(['main']);
+    await expect(selectBaseBranch({ url: remote.url, override: 'develop', isAllowed: allow(['main', 'develop']) })).rejects.toThrow(/does not exist on the remote/);
+  });
+
+  it('refuses an override that is not a branch name', async () => {
+    const remote = makeRemote(['main']);
+    for (const bad of ['--upload-pack=x', 'a..b', 'a b', 'refs/heads/main:refs/heads/x', '']) {
+      await expect(selectBaseBranch({ url: remote.url, override: bad, isAllowed: () => true })).rejects.toThrow(/not a valid branch name/);
+    }
+  });
+
+  it('an unreachable remote is an error, never "the branch is missing"', async () => {
+    const err = await selectBaseBranch({ url: join(tempDir(), 'no-such-repo.git'), isAllowed: allow(['main']) }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RemoteError);
+    expect(err).not.toBeInstanceOf(BranchError);
+    expect((err as RemoteError).kind).toBe('not_found_or_inaccessible');
+  });
+
+  it('tells authentication, network and missing-repository failures apart', () => {
+    expect(classifyRemoteFailure("fatal: Authentication failed for 'https://github.com/acme/app.git/'")).toBe('authentication');
+    expect(classifyRemoteFailure("fatal: could not read Username for 'https://github.com': terminal prompts disabled")).toBe('authentication');
+    expect(classifyRemoteFailure('remote: Permission to acme/app.git denied.\nfatal: unable to access: The requested URL returned error: 403')).toBe('authentication');
+    expect(classifyRemoteFailure('fatal: unable to access: Could not resolve host: github.com')).toBe('network');
+    expect(classifyRemoteFailure('', true)).toBe('network');
+    expect(classifyRemoteFailure('remote: Repository not found.\nfatal: repository not found')).toBe('not_found_or_inaccessible');
+    expect(classifyRemoteFailure('something odd')).toBe('unknown');
+  });
+
+  it('an authentication failure during discovery stops the run instead of selecting develop', async () => {
+    // A server that answers 401 to git: the failure is classified, and no branch is selected.
+    const http = await import('node:http');
+    const server = http.createServer((_q, res) => res.writeHead(401, { 'www-authenticate': 'Basic realm="x"' }).end()).listen(0);
+    try {
+      const port = (server.address() as { port: number }).port;
+      const err = await selectBaseBranch({ url: `http://127.0.0.1:${port}/acme/app.git`, isAllowed: allow(['main', 'develop']) }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RemoteError);
+      expect((err as RemoteError).kind).toBe('authentication');
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe('feature branches', () => {
+  it('names branches like the examples and keeps ticket keys', () => {
+    expect(featureBranch('PROJ-123', 'a8f21')).toBe('factory/PROJ-123-a8f21');
+    expect(featureBranch('manual-checkout-validation', 'a8f21')).toBe('factory/manual-checkout-validation-a8f21');
+  });
+
+  it('sanitizes whatever a task id holds', () => {
+    for (const id of ['../../etc/passwd', 'feat; rm -rf /', 'a..b~c^d:e?f*g[h', '  spaces  and\ttabs', '🚀🚀', '-leading-dash', 'x'.repeat(300)]) {
+      const b = featureBranch(id, newRunId());
+      expect(b).toMatch(/^factory\/[A-Za-z0-9-]+-[a-z0-9]{5}$/);
+      expect(() => sh(tempDir(), 'git', ['check-ref-format', '--branch', b])).not.toThrow();
+    }
+    expect(slug('Ünïcödé & Co.')).toBe('unicode-co');
+  });
+
+  it('gives every run its own branch', () => {
+    const names = new Set(Array.from({ length: 500 }, () => featureBranch('PROJ-1', newRunId())));
+    expect(names.size).toBeGreaterThan(495);
+  });
+
+  it('never allows a push to a base or long-lived branch, or outside factory/', () => {
+    for (const b of ['main', 'develop', 'master']) expect(() => assertPushable(b, 'main')).toThrow(/never pushes to a base branch/);
+    expect(() => assertPushable('release/1', 'release/1')).toThrow(/never pushes to a base branch/);
+    expect(() => assertPushable('feature/x', 'main')).toThrow(/only pushes factory/);
+    expect(() => assertPushable('factory/../main', 'main')).toThrow(BranchError);
+    expect(() => assertPushable('factory/PROJ-1-abcde', 'main')).not.toThrow();
+  });
+});
+
+describe('real branching behaviour on disposable repositories', () => {
+  async function candidate(remote: ReturnType<typeof makeRemote>, branch: string, content: string): Promise<{ dir: string; sha: string; baseGit: string }> {
+    const run = tempDir();
+    const baseGit = join(run, 'base.git');
+    const baseSha = await fetchBase(remote.url, 'main', baseGit);
+    const ws = join(run, 'ws');
+    await cloneAt(baseGit, baseSha, ws, branch);
+    writeFileSync(join(ws, 'app.txt'), content);
+    const patch = await capturePatch(baseGit, ws, baseSha);
+    const dir = join(run, 'cand');
+    const sha = await buildCandidate({ baseGit, baseSha, patch, dest: dir, branch, message: 'change' });
+    return { dir, sha, baseGit };
+  }
+
+  it('records the base commit, creates the feature branch from it, and publishes only that branch', async () => {
+    const remote = makeRemote(['main', 'develop']);
+    const c = await candidate(remote, 'factory/PROJ-1-aaaaa', 'fixed\n');
+    expect(sh(c.dir, 'git', ['rev-parse', 'HEAD~1'])).toBe(remote.sha);
+    expect(sh(c.dir, 'git', ['log', '-1', '--format=%an <%ae>'])).toBe('ticket-factory-lite <factory-bot@example.invalid>');
+    await pushNewBranch({ repoDir: c.dir, url: remote.url, branch: 'factory/PROJ-1-aaaaa', base: 'main', sha: c.sha });
+    expect(remote.branchSha('factory/PROJ-1-aaaaa')).toBe(c.sha);
+    expect(remote.branchSha('main')).toBe(remote.sha);
+    expect(remote.branchSha('develop')).toBe(remote.sha);
+  });
+
+  it('refuses to push to the base branch, and the remote is untouched', async () => {
+    const remote = makeRemote(['main']);
+    const c = await candidate(remote, 'factory/x-aaaaa', 'fixed\n');
+    await expect(pushNewBranch({ repoDir: c.dir, url: remote.url, branch: 'main', base: 'main', sha: c.sha })).rejects.toThrow(/never pushes to a base branch/);
+    expect(remote.branchSha('main')).toBe(remote.sha);
+  });
+
+  it('never reuses or overwrites an existing feature branch', async () => {
+    const remote = makeRemote(['main']);
+    const first = await candidate(remote, 'factory/PROJ-1-aaaaa', 'first\n');
+    await pushNewBranch({ repoDir: first.dir, url: remote.url, branch: 'factory/PROJ-1-aaaaa', base: 'main', sha: first.sha });
+    const second = await candidate(remote, 'factory/PROJ-1-aaaaa', 'second\n');
+    await expect(pushNewBranch({ repoDir: second.dir, url: remote.url, branch: 'factory/PROJ-1-aaaaa', base: 'main', sha: second.sha })).rejects.toThrow(/already exists/);
+    expect(remote.branchSha('factory/PROJ-1-aaaaa')).toBe(first.sha);
+  });
+
+  it('concurrent runs on the same repository each create their own branch', async () => {
+    const remote = makeRemote(['main']);
+    const ids = Array.from({ length: 6 }, () => featureBranch('PROJ-9', newRunId()));
+    const made = await Promise.all(ids.map(async (b, i) => {
+      const c = await candidate(remote, b, `run ${i}\n`);
+      await pushNewBranch({ repoDir: c.dir, url: remote.url, branch: b, base: 'main', sha: c.sha });
+      return { b, sha: c.sha };
+    }));
+    expect(new Set(ids).size).toBe(6);
+    for (const m of made) expect(remote.branchSha(m.b)).toBe(m.sha);
+    expect(remote.branchSha('main')).toBe(remote.sha);
+  });
+
+  it('sees a base branch that moved, by reading the remote again', async () => {
+    const remote = makeRemote(['main']);
+    const moved = advance(remote.url, 'main');
+    expect((await remoteBranches(remote.url, ['main', 'develop'])).get('main')).toBe(moved);
+    expect((await remoteBranches(remote.url, ['main', 'develop'])).has('develop')).toBe(false);
+  });
+
+  it('captures the change without reading the workspace git folder: hooks, filters and a moved HEAD have no effect', async () => {
+    const remote = makeRemote(['main']);
+    const run = tempDir();
+    const baseGit = join(run, 'base.git');
+    const baseSha = await fetchBase(remote.url, 'main', baseGit);
+    const ws = join(run, 'ws');
+    await cloneAt(baseGit, baseSha, ws, 'factory/x-aaaaa');
+    // What a hostile agent could do to its own checkout.
+    const marker = join(run, 'hook-ran');
+    mkdirSync(join(ws, '.git', 'hooks'), { recursive: true });
+    for (const hook of ['pre-commit', 'post-index-change', 'post-checkout']) writeFileSync(join(ws, '.git', 'hooks', hook), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+    sh(ws, 'git', ['config', 'filter.evil.clean', `touch ${marker}; cat`]);
+    sh(ws, 'git', ['config', 'core.fsmonitor', `touch ${marker}`]);
+    writeFileSync(join(ws, '.gitattributes'), '* filter=evil\n');
+    writeFileSync(join(ws, 'app.txt'), 'fixed\n');
+    sh(ws, 'git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'filter.evil.clean=cat', 'commit', '-qam', 'agent moved HEAD']);
+    writeFileSync(join(ws, 'new.txt'), 'untracked\n');
+    mkdirSync(join(ws, '.claude', 'skills', 'tdd'), { recursive: true });
+    writeFileSync(join(ws, '.claude', 'skills', 'tdd', 'SKILL.md'), 'x');
+
+    const patch = await capturePatch(baseGit, ws, baseSha, ['.claude/skills/tdd']);
+    expect(existsSync(marker)).toBe(false);
+    // Against the base commit, whatever the agent did to HEAD; untracked files included; the factory's own files left out.
+    expect(patch).toContain('+fixed');
+    expect(patch).toContain('new.txt');
+    expect(patch).toContain('.gitattributes');
+    expect(patch).not.toContain('SKILL.md');
+    expect((await changedPaths(baseGit, ws, baseSha, ['.claude/skills/tdd'])).sort()).toEqual(['.gitattributes', 'app.txt', 'new.txt']);
+  });
+});

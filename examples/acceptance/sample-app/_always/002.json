@@ -1,0 +1,6 @@
+{
+  "name": "a negative quantity is refused",
+  "steps": [
+    { "method": "POST", "path": "/checkout", "body": { "items": [{ "sku": "tea", "priceCents": 450, "quantity": -3 }] }, "expect": { "status": 400, "bodyContains": ["quantity must be a positive whole number"] } }
+  ]
+}

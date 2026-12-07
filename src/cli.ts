@@ -1,0 +1,255 @@
+#!/usr/bin/env node
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { HostClaude, type AgentRunner } from './claude.js';
+import { ConfigError, loadConfig, loadProfile, remoteUrl, resolveRepository, type Task } from './config.js';
+import { runFactory } from './factory.js';
+import { gitAuth, gitEnv, newRunId, type GitAuth } from './git.js';
+import { GitHub, githubCredential, type GithubCredential } from './github.js';
+import { inspectRepository, renderProposal } from './onboard.js';
+import { DockerClaude } from './sandbox.js';
+import { JIRA_KEY, jiraClientFromEnv, jiraReporter, mockIssue, normalizeIssue, type Reporter } from './sources/jira.js';
+import { manualTask } from './sources/manual.js';
+import { run } from './util/exec.js';
+import { planeEnv } from './util/plane-env.js';
+import { scrub } from './util/scrub.js';
+
+const HELP = `ticket-factory-lite: one task, one ephemeral run, one verified draft PR.
+
+  factory run --repo <key|owner/name> --task "<text>"      a task typed by hand
+  factory run --repo <key|owner/name> --spec ./task.md     a Markdown specification
+  factory run --jira PROJ-123 [--repo <key|owner/name>]    a Jira ticket, read from Jira
+
+  Options for run:
+    --base <branch>              base branch override (must be authorized for the repository and exist)
+    --dry-run                    resolve the task, repository and base branch, then stop; nothing is changed
+    --local-only                 run everything, but push nothing, open no PR and write nothing to Jira
+    --repairs <n>                repair attempts after the first implementation (default from the registry: 3)
+    --timeout <minutes>          limit for the whole run
+    --budget <usd>               stop when the agent runs have cost this much
+    --model <name>               model for the coder (the reviewer uses agent.reviewModel when set)
+    --agent-mode <host|docker>   where the agent runs (default from the registry)
+    --verify-mode <host|docker>  where verification commands run (default from the registry)
+    --jira-mock <file|dir>       read the issue from a JSON file instead of Jira; disables Jira writes
+    --jira-report / --no-jira-report   post comments and transitions (default from the registry)
+    --github-auth gh             use the local GitHub CLI login (disposable development repositories only)
+    --allow-dependency-changes   let this run change dependency files
+    --test-changes <allow|add-only|none>
+    --allow-duplicate            open a PR even if this ticket already has an open factory PR
+    --acceptance <dir>           root of hidden acceptance cases (default: ./acceptance or FACTORY_ACCEPTANCE_DIR)
+    --artifacts <dir>            where to write the report and evidence (default: ./artifacts/<task>-<run>)
+    --keep-workspace             do not delete the temporary run folder (debugging)
+    --config <file>              registry file (default: ./repositories.yaml or FACTORY_CONFIG)
+
+  factory onboard --path <checkout> | --repo <owner/name> [--out <file>]
+      Inspect a repository and print a PROPOSED verification profile. Runs nothing, registers nothing.
+
+  factory check [--config <file>]
+      Validate the registry and every profile it uses.
+
+Exit codes: 0 success, 1 verification did not pass (or time or budget ran out), 2 rejected or infrastructure error, 3 security policy violation.
+`;
+
+const fail = (message: string): never => {
+  console.error(`error: ${scrub(message)}`);
+  process.exit(2);
+};
+
+const num = (v: string | undefined, name: string): number | undefined => {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) fail(`--${name} needs a number, got "${v}"`);
+  return n;
+};
+
+async function ensureImage(tag: string, root: string, name: string, log: (m: string) => void): Promise<void> {
+  if ((await run('docker', ['image', 'inspect', tag], { env: planeEnv() })).code === 0) return;
+  log(`building the ${name} image (${tag}); this happens once per machine`);
+  const built = await run('docker', ['build', '-q', '-t', tag, '-f', join(root, 'docker', name, 'Dockerfile'), join(root, 'docker', name)], { env: planeEnv({ DOCKER_BUILDKIT: '1' }), timeoutMs: 30 * 60_000 });
+  if (built.code !== 0) throw new Error(`could not build ${tag}: ${(built.stderr + built.stdout).trim().slice(-600)}`);
+}
+
+async function cmdRun(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args: argv,
+    options: {
+      repo: { type: 'string' }, task: { type: 'string' }, spec: { type: 'string' }, jira: { type: 'string' }, 'jira-mock': { type: 'string' },
+      base: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'local-only': { type: 'boolean' }, repairs: { type: 'string' }, timeout: { type: 'string' },
+      budget: { type: 'string' }, model: { type: 'string' }, 'agent-mode': { type: 'string' }, 'verify-mode': { type: 'string' },
+      'jira-report': { type: 'boolean' }, 'no-jira-report': { type: 'boolean' }, 'github-auth': { type: 'string' },
+      'allow-dependency-changes': { type: 'boolean' }, 'test-changes': { type: 'string' }, 'allow-duplicate': { type: 'boolean' },
+      acceptance: { type: 'string' }, artifacts: { type: 'string' }, 'keep-workspace': { type: 'boolean' }, config: { type: 'string' },
+    },
+    strict: true,
+  });
+  const log = (m: string): void => console.error(`[factory] ${scrub(m)}`);
+  const config = loadConfig(v.config);
+  const { registry } = config;
+  for (const [flag, key] of [['agent-mode', 'agent'], ['verify-mode', 'verification']] as const) {
+    const mode = v[flag];
+    if (mode === undefined) continue;
+    if (mode !== 'host' && mode !== 'docker') fail(`--${flag} is host or docker`);
+    registry[key].mode = mode as 'host' | 'docker';
+  }
+  const testChanges = v['test-changes'];
+  if (testChanges !== undefined && !['allow', 'add-only', 'none'].includes(testChanges)) fail('--test-changes is allow, add-only or none');
+  if (v['github-auth'] !== undefined && v['github-auth'] !== 'gh') fail('--github-auth only accepts "gh"');
+  const sources = [v.task, v.spec, v.jira].filter((x) => x !== undefined).length;
+  if (sources !== 1) fail('give exactly one of --task, --spec or --jira');
+  const dryRun = v['dry-run'] === true;
+  const localOnly = v['local-only'] === true;
+
+  // Intake. Both sources end in the same Task, and the engine sees only that.
+  let task: Task;
+  let jiraWrites = false;
+  const mock = v['jira-mock'] ?? process.env.FACTORY_JIRA_MOCK;
+  if (v.jira !== undefined) {
+    const key = v.jira.trim();
+    if (!JIRA_KEY.test(key)) fail(`"${key}" is not a Jira issue key (like PROJ-123)`);
+    if (mock) task = normalizeIssue(mockIssue(mock, key), registry.jira, registry.jira.baseUrl);
+    else {
+      const client = jiraClientFromEnv(registry.jira);
+      task = normalizeIssue(await client.issue(key, registry.jira), registry.jira, client.baseUrl);
+    }
+    const wanted = v['no-jira-report'] ? false : v['jira-report'] === true || registry.jira.report.enabled;
+    jiraWrites = wanted && !mock && !dryRun && !localOnly;
+  } else task = manualTask({ text: v.task, specFile: v.spec });
+  log(`task ${task.id}: ${task.title}`);
+
+  // The repository is resolved here once, only to mint a credential scoped to it. The engine resolves and checks it again.
+  const { repo } = resolveRepository(registry, task, v.repo);
+  let credential: GithubCredential | null = null;
+  let auth: GitAuth | undefined;
+  let agent: AgentRunner | null = null;
+  let dockerAgent: DockerClaude | null = null;
+  try {
+    credential = await githubCredential(registry, repo, { useGhCli: v['github-auth'] === 'gh' });
+    // The credential is sent only to the configured code host, never to another URL a registry entry may name.
+    const hostPrefix = `${registry.github.gitUrl.replace(/\/$/, '')}/`;
+    if (credential && remoteUrl(registry, repo).startsWith(hostPrefix)) auth = gitAuth(hostPrefix, credential.token);
+    const runId = newRunId();
+    if (!dryRun) {
+      if (registry.verification.mode === 'docker') await ensureImage(loadProfile(config, repo).image ?? registry.verification.image, config.root, 'verify', log);
+      if (registry.agent.mode === 'docker') {
+        if (!process.env.ANTHROPIC_API_KEY) throw new ConfigError('agent.mode docker needs ANTHROPIC_API_KEY: the key is given to a per-run proxy and never to the agent container. Bedrock and a local session work in host mode only.');
+        dockerAgent = new DockerClaude({ root: config.root, runId, image: registry.agent.image, memory: registry.agent.memory, apiKey: process.env.ANTHROPIC_API_KEY });
+        agent = dockerAgent;
+      } else agent = new HostClaude();
+    }
+    let reporter: Reporter | null = null;
+    if (jiraWrites) reporter = jiraReporter(jiraClientFromEnv(registry.jira), task.id, runId, registry.jira, log);
+    else if (task.source === 'jira') log('Jira writes are off for this run');
+
+    const result = await runFactory(
+      {
+        task,
+        repo: v.repo,
+        baseBranch: v.base,
+        dryRun,
+        localOnly,
+        repairAttempts: num(v.repairs, 'repairs'),
+        timeoutMinutes: num(v.timeout, 'timeout'),
+        budgetUsd: num(v.budget, 'budget'),
+        model: v.model,
+        artifactsDir: v.artifacts,
+        acceptanceRoot: v.acceptance,
+        allowDependencyChanges: v['allow-dependency-changes'],
+        testChanges: testChanges as 'allow' | 'add-only' | 'none' | undefined,
+        allowDuplicate: v['allow-duplicate'],
+        keepWorkspace: v['keep-workspace'],
+      },
+      {
+        config,
+        agent: agent ?? { run: async () => { throw new Error('no agent in a dry run'); } },
+        codeHost: credential ? new GitHub({ apiUrl: registry.github.apiUrl, token: credential.token }) : null,
+        gitAuth: auth,
+        reporter,
+        log,
+        runId,
+      },
+    );
+    const r = result.report;
+    console.log(readFileSync(join(result.artifactsDir, 'report.md'), 'utf8'));
+    console.error(`[factory] report: ${join(result.artifactsDir, 'report.md')}`);
+    // For a CI system: plain values, written to files it names. Nothing here is interpolated into a shell.
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `status=${r.status}\npr_url=${r.pullRequest?.url ?? ''}\nrun_id=${r.runId}\nartifacts_dir=${result.artifactsDir}\n`);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, readFileSync(join(result.artifactsDir, 'report.md'), 'utf8'));
+    return result.exitCode;
+  } finally {
+    await dockerAgent?.dispose().catch(() => undefined);
+    await credential?.revoke().catch(() => undefined);
+  }
+}
+
+async function cmdOnboard(argv: string[]): Promise<number> {
+  const { values: v } = parseArgs({ args: argv, options: { path: { type: 'string' }, repo: { type: 'string' }, out: { type: 'string' }, config: { type: 'string' }, 'github-auth': { type: 'string' } }, strict: true });
+  if ((v.path === undefined) === (v.repo === undefined)) fail('give --path <checkout> or --repo <owner/name>');
+  let dir = v.path ? resolve(v.path) : '';
+  let temp: string | null = null;
+  const name = v.repo ?? dir;
+  try {
+    if (v.repo) {
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(v.repo)) fail('--repo is owner/name');
+      // Read-only, shallow, into a temporary folder that is deleted. This does not add the repository to the allowlist.
+      const gitUrl = existsSync(resolve(v.config ?? 'repositories.yaml')) ? loadConfig(v.config).registry.github.gitUrl : 'https://github.com';
+      const token = process.env.FACTORY_GITHUB_TOKEN ?? (v['github-auth'] === 'gh' ? (await run('gh', ['auth', 'token'])).stdout.trim() : '');
+      temp = mkdtempSync(join(tmpdir(), 'tfl-onboard-'));
+      const r = await run('git', ['clone', '-q', '--depth', '1', `${gitUrl.replace(/\/$/, '')}/${v.repo}.git`, temp], { env: gitEnv(token ? gitAuth(`${gitUrl.replace(/\/$/, '')}/`, token) : {}), timeoutMs: 300_000 });
+      if (r.code !== 0) fail(`could not clone ${v.repo}: ${r.stderr.trim().slice(-300)}`);
+      dir = temp;
+    } else if (!existsSync(dir)) fail(`${dir} does not exist`);
+    const text = renderProposal(inspectRepository(dir), v.repo ?? `<owner>/${basename(name)}`);
+    if (v.out) {
+      if (existsSync(v.out)) fail(`${v.out} exists; nothing was written`);
+      writeFileSync(v.out, text);
+      console.error(`[factory] proposal written to ${v.out}. Review it before use.`);
+    } else console.log(text);
+    return 0;
+  } finally {
+    if (temp) rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+function cmdCheck(argv: string[]): number {
+  const { values: v } = parseArgs({ args: argv, options: { config: { type: 'string' } }, strict: true });
+  const config = loadConfig(v.config);
+  const problems: string[] = [];
+  for (const [key, r] of Object.entries(config.registry.repositories)) {
+    try {
+      const p = loadProfile(config, { ...r, key });
+      planeEnv(p.env);
+      console.log(`ok  ${key}: ${r.repository} -> ${remoteUrl(config.registry, { ...r, key })} (profile ${r.profile}, Jira projects: ${r.jiraProjects.join(', ') || 'none'})`);
+    } catch (err) {
+      problems.push(`${key}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const seen = new Map<string, string>();
+  for (const [key, r] of Object.entries(config.registry.repositories)) {
+    for (const p of r.jiraProjects) {
+      if (seen.has(p)) console.log(`note: Jira project ${p} maps to both ${seen.get(p)} and ${key}; tickets in it need --repo or the repository field`);
+      seen.set(p, key);
+    }
+  }
+  for (const p of problems) console.error(`error: ${p}`);
+  return problems.length ? 2 : 0;
+}
+
+async function main(): Promise<void> {
+  const [command, ...rest] = process.argv.slice(2);
+  try {
+    if (command === 'run') process.exitCode = await cmdRun(rest);
+    else if (command === 'onboard') process.exitCode = await cmdOnboard(rest);
+    else if (command === 'check') process.exitCode = cmdCheck(rest);
+    else {
+      console.log(HELP);
+      process.exitCode = command === undefined || command === 'help' || command === '--help' ? 0 : 2;
+    }
+  } catch (err) {
+    console.error(`error: ${scrub(err instanceof Error ? err.message : String(err))}`);
+    process.exitCode = 2;
+  }
+}
+
+void main();
