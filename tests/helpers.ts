@@ -85,9 +85,22 @@ export class FakeAgent implements AgentRunner {
   constructor(
     private readonly code: (cwd: string, round: number, req: ClaudeRequest) => void | Partial<ClaudeResult> | Promise<void | Partial<ClaudeResult>>,
     private readonly review: (n: number, req: ClaudeRequest) => unknown = (_n, req) => APPROVE([...req.prompt.matchAll(/^\| (\S+:\d+) \|.*\| passed \|/gm)].map((m) => m[1]!).slice(-1)),
+    /** The planner's answer, and what the acceptance author does in its own copy of the repository. */
+    private readonly extra: { plan?: (req: ClaudeRequest) => unknown; author?: (cwd: string, req: ClaudeRequest) => void | Partial<ClaudeResult> } = {},
   ) {}
+  planRuns: ClaudeRequest[] = [];
+  authorRuns: ClaudeRequest[] = [];
 
   async run(req: ClaudeRequest): Promise<ClaudeResult> {
+    if (req.prompt.startsWith('# Role: planner')) {
+      this.planRuns.push(req);
+      const out = this.extra.plan ? this.extra.plan(req) : { summary: 'Make the change the task asks for.', steps: ['Change the file', 'Run the checks'] };
+      return ok({ structured: out, resultText: JSON.stringify(out), costUsd: 0 });
+    }
+    if (req.prompt.includes('# Role: acceptance author')) {
+      this.authorRuns.push(req);
+      return ok({ costUsd: 0, ...(this.extra.author?.(req.cwd, req) ?? {}) });
+    }
     if (req.jsonSchema) {
       this.reviewRuns.push(req);
       const out = this.review(this.reviewRuns.length - 1, req);

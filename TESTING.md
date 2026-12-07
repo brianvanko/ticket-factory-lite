@@ -68,3 +68,26 @@ fixed and covered by a test: with a wrong token Jira Cloud answers 404, not 401,
   allowlist was started but no package install was made through it.
 - The shared profiles (`nextjs`, `react`, `nestjs`, `fastify`, `node`) are validated as configuration; no real
   application of those kinds was run through them.
+
+## Later additions (same day)
+
+`npm test` now: 187 passed, 4 skipped (the Docker tests, last run at 4 of 4 before these additions).
+
+| File | Tests | Covers |
+|---|---|---|
+| `tests/prbody.test.ts` | 13 | The diagram cleaner (inert flowcharts only), the fallback diagram, UI detection, the new PR layout, screenshots on a separate evidence branch pushed to a real local repository, the no-screenshot notice, local-only |
+| `tests/author.test.ts` | 10 | The planner (read-only, guides round 0, shown in the PR, failure costs a note); the acceptance author (kept only if it fails on the base, test configuration and non-test files ignored, pytest load errors dropped, credentials dropped, never visible to the coder, titles but not code in repair feedback, blocks the PR when never satisfied, switch-off) |
+| `tests/onboard-agent.test.ts` | 5 | The onboarding agent's answer turned into a profile and journeys; proof on the base (failing command made optional, failing journey left out, application that does not start) |
+
+Real runs:
+
+- **A real Jira ticket on a real private repository**: read from Jira, implemented, verified by the repository's full
+  test suite (1,109 tests), reviewed, pushed, opened as a draft PR, with start and result comments on the ticket. The first
+  attempt failed on a factory bug (an ignored path in an exclusion); it is fixed and has a test.
+- **Jira writes and a status transition** on a real ticket.
+- **The planner and the acceptance author with the real CLI** on the sample application: the author wrote one file with
+  seven checks, all failing on the base; the coder passed them first time without seeing them. Whole run: 67 s, $0.60.
+- **The reviewer's diagram** with the real CLI, which showed escaped line breaks that the cleaner now accepts.
+
+Not exercised for real: the onboarding agent (`onboard --agent`), a screenshot rendered on GitHub, and a repair round
+driven by a failing generated check with the real model.

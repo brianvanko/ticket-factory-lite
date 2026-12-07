@@ -24,6 +24,11 @@ export interface SealedResult {
   passed: number;
   failedCases: number[];
   reason?: string;
+  /**
+   * Plain-word titles of failed checks that an agent wrote from the task before the code existed. They restate the task, so
+   * they may be shown. A case a person wrote never appears here.
+   */
+  failedTitles?: string[];
 }
 
 export interface AcceptanceDirs {
@@ -113,6 +118,14 @@ export interface OverlayOutcome {
   detail: string;
   /** False when the tests ran with the network still attached (the host bench cannot cut it). */
   isolated: boolean;
+  /** Set for a check an agent wrote from the task: what it checks, in plain words. */
+  title?: string;
+}
+
+/** One hidden case made of test files: the folders that hold them, and a title when the case may be named. */
+export interface OverlayGroup {
+  dirs: string[];
+  title?: string;
 }
 
 /**
@@ -123,54 +136,80 @@ export interface OverlayOutcome {
  *    them out fails instead of passing, and the run counts only if the runner's own output shows every hidden file ran.
  */
 export async function runOverlay(bench: Bench, profile: Profile, overlayDirs: string[], signal?: AbortSignal): Promise<OverlayOutcome> {
-  if (!profile.testFiles) return { passed: null, detail: 'the profile has no testFiles command, so hidden test files cannot be run', isolated: false };
+  return (await runOverlayGroups(bench, profile, [{ dirs: overlayDirs }], signal))[0]!;
+}
+
+/** As `runOverlay`, for several cases on one bench: setup once, off the network once, then each group is run and judged alone. */
+export async function runOverlayGroups(bench: Bench, profile: Profile, groups: OverlayGroup[], signal?: AbortSignal): Promise<OverlayOutcome[]> {
+  const all = (passed: null, detail: string, isolated = false): OverlayOutcome[] => groups.map((g) => ({ passed, detail, isolated, ...(g.title ? { title: g.title } : {}) }));
+  if (!profile.testFiles) return all(null, 'the profile has no testFiles command, so hidden test files cannot be run');
   const timeoutMs = profile.commandTimeoutMinutes * 60_000;
   for (const command of profile.setup) {
     const r = await bench.exec(command, { timeoutMs, signal });
-    if (r.code !== 0) return { passed: null, detail: r.timedOut ? 'setup timed out, so the hidden tests could not run' : 'setup failed, so the hidden tests could not run', isolated: false };
+    if (r.code !== 0) return all(null, r.timedOut ? 'setup timed out, so the hidden tests could not run' : 'setup failed, so the hidden tests could not run');
   }
   const isolated = await bench.cutNetwork();
-  if (!isolated && bench.kind === 'docker') return { passed: null, detail: 'could not take the test container off the network, so the hidden tests were not run', isolated };
-  const files: { rel: string; source: string }[] = [];
-  for (const dir of overlayDirs) {
-    for (const rel of listFiles(dir)) {
-      await bench.copyIn(join(dir, rel), rel);
-      files.push({ rel, source: readFileSync(join(dir, rel), 'utf8') });
-    }
-  }
+  if (!isolated && bench.kind === 'docker') return all(null, 'could not take the test container off the network, so the hidden tests were not run', isolated);
   const runner = detectRunner(profile.testFiles);
   const verbosity = runner === 'pytest' ? ' -v -v' : '';
-  const run = await bench.exec(`${profile.testFiles}${verbosity} ${files.map((f) => shq(f.rel)).join(' ')}`, { timeoutMs, signal });
-  if (run.timedOut || run.aborted) return { passed: null, detail: 'the hidden tests timed out, so they say nothing about the change', isolated };
-  if (run.code === 126 || run.code === 127) return { passed: null, detail: 'the testFiles command could not be started', isolated };
-  if (run.code !== 0) return { passed: false, detail: `exit ${run.code}`, isolated };
-  const output = `${run.stdout}\n${run.stderr}`;
-  const unseen = files.filter((f) => !reportedAsRun(output, f.rel, runner, f.source));
-  if (unseen.length > 0) return { passed: false, detail: `the test runner exited 0 but did not report running ${unseen.length} of ${files.length} hidden test file(s)`, isolated };
-  return { passed: true, detail: 'passed', isolated };
+  const staged: { rel: string; source: string }[][] = [];
+  for (const g of groups) {
+    const files: { rel: string; source: string }[] = [];
+    for (const dir of g.dirs) {
+      for (const rel of listFiles(dir)) {
+        await bench.copyIn(join(dir, rel), rel);
+        files.push({ rel, source: readFileSync(join(dir, rel), 'utf8') });
+      }
+    }
+    staged.push(files);
+  }
+  const out: OverlayOutcome[] = [];
+  for (const [i, files] of staged.entries()) {
+    const title = groups[i]!.title;
+    const done = (passed: boolean | null, detail: string): void => void out.push({ passed, detail, isolated, ...(title ? { title } : {}) });
+    const run = await bench.exec(`${profile.testFiles}${verbosity} ${files.map((f) => shq(f.rel)).join(' ')}`, { timeoutMs, signal });
+    if (run.timedOut || run.aborted) done(null, 'the hidden tests timed out, so they say nothing about the change');
+    else if (run.code === 126 || run.code === 127) done(null, 'the testFiles command could not be started');
+    else if (run.code !== 0) done(false, `exit ${run.code}`);
+    else {
+      const output = `${run.stdout}\n${run.stderr}`;
+      const unseen = files.filter((f) => !reportedAsRun(output, f.rel, runner, f.source));
+      if (unseen.length > 0) done(false, `the test runner exited 0 but did not report running ${unseen.length} of ${files.length} hidden test file(s)`);
+      else done(true, 'passed');
+    }
+  }
+  return out;
 }
 
 /**
  * One result for all hidden cases. Journeys are numbered first; the overlay tests count together as the last case. A failure
  * anywhere fails it; anything that did not run keeps it from passing.
  */
-export function mergeSealed(journeys: JourneySetResult | undefined, journeyCount: number, overlay: OverlayOutcome | undefined): SealedResult {
+export function mergeSealed(journeys: JourneySetResult | undefined, journeyCount: number, overlay: OverlayOutcome | OverlayOutcome[] | undefined): SealedResult {
   const j = journeys && journeys.status !== 'none' ? journeys : undefined;
-  if (!j && !overlay) return { status: 'none', total: 0, passed: 0, failedCases: [] };
+  const overlays = overlay === undefined ? [] : Array.isArray(overlay) ? overlay : [overlay];
+  if (!j && overlays.length === 0) return { status: 'none', total: 0, passed: 0, failedCases: [] };
   const jTotal = j ? journeyCount : 0;
-  const total = jTotal + (overlay ? 1 : 0);
-  const failedCases = [...(j && j.status !== 'could_not_run' ? j.results.flatMap((r, i) => (r.passed ? [] : [i + 1])) : []), ...(overlay?.passed === false ? [jTotal + 1] : [])];
-  const passed = (j && j.status !== 'could_not_run' ? j.results.filter((r) => r.passed).length : 0) + (overlay?.passed === true ? 1 : 0);
-  const notRun = j?.status === 'could_not_run' || overlay?.passed === null;
+  const total = jTotal + overlays.length;
+  const jRan = j && j.status !== 'could_not_run';
+  const failedCases = [...(jRan ? j.results.flatMap((r, i) => (r.passed ? [] : [i + 1])) : []), ...overlays.flatMap((o, i) => (o.passed === false ? [jTotal + i + 1] : []))];
+  const passed = (jRan ? j.results.filter((r) => r.passed).length : 0) + overlays.filter((o) => o.passed === true).length;
+  const notRun = j?.status === 'could_not_run' || overlays.some((o) => o.passed === null);
   const status = failedCases.length > 0 ? 'failed' : notRun ? 'did_not_run' : 'passed';
   // Only the factory's own words about why something did not run. Never a case's failure text.
-  const reason = notRun ? [j?.status === 'could_not_run' ? j.detail : undefined, overlay?.passed === null ? overlay.detail : undefined].filter(Boolean).join('; ') : undefined;
-  return { status, total, passed, failedCases, ...(reason ? { reason } : {}) };
+  const reason = notRun ? [...new Set([j?.status === 'could_not_run' ? j.detail : undefined, ...overlays.filter((o) => o.passed === null).map((o) => o.detail)].filter(Boolean))].join('; ') : undefined;
+  const failedTitles = overlays.filter((o) => o.passed === false && o.title).map((o) => o.title!);
+  return { status, total, passed, failedCases, ...(reason ? { reason } : {}), ...(failedTitles.length ? { failedTitles } : {}) };
 }
 
 /** What the agent is told about hidden cases: how many failed and which numbers. Nothing else. */
 export function sealedFeedback(s: SealedResult): string {
-  if (s.status === 'failed') return `Hidden acceptance cases: ${s.failedCases.length} of ${s.total} failed (case ${s.failedCases.join(', ')}). You cannot see these cases. They check the behaviour the task asks for; re-read the task and its acceptance criteria and fix the behaviour, not the symptom.`;
+  if (s.status === 'failed') {
+    return [
+      `Hidden acceptance cases: ${s.failedCases.length} of ${s.total} failed (case ${s.failedCases.join(', ')}). You cannot see these cases. They check the behaviour the task asks for; re-read the task and its acceptance criteria and fix the behaviour, not the symptom.`,
+      ...(s.failedTitles?.length ? ['What some of the failed cases check, in plain words (their code stays hidden):', ...s.failedTitles.slice(0, 12).map((t) => `- ${t.replace(/\s+/g, ' ').slice(0, 300)}`)] : []),
+    ].join('\n');
+  }
   if (s.status === 'did_not_run') return `Hidden acceptance cases could not run: ${s.reason ?? 'unknown reason'}.`;
   return '';
 }

@@ -1,7 +1,7 @@
 // Git operations of the trusted orchestrator. Parts adapted from ticket-factory src/util/git.ts, src/prset/push.ts and
 // src/sandbox/capture.ts (MIT). The force-with-lease push of the reference is not here: this file never forces.
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { must, run } from './util/exec.js';
 import { redactEmails } from './util/pii.js';
@@ -181,20 +181,48 @@ export async function capturePatch(baseGit: string, workspace: string, baseSha: 
 
 /**
  * The paths that differ from the base commit right now. Called after setup and before the agent starts, so that what setup
- * itself wrote (a lock file the repository does not commit, a generated file) is not later taken for the agent's change.
+ * itself wrote (a lock file the repository does not commit, a virtual environment it does not ignore) is not later taken
+ * for the agent's change. A folder that is new as a whole comes back as one entry, not as its thousands of files.
  */
-export async function changedPaths(baseGit: string, workspace: string, baseSha: string, exclude: string[] = []): Promise<string[]> {
-  return (await captured(baseGit, workspace, baseSha, exclude, ['--name-only', '--no-renames', '-z'])).split('\0').filter(Boolean);
+export async function changedPaths(baseGit: string, workspace: string, baseSha: string): Promise<string[]> {
+  const index = join(baseGit, `capture-index-${randomBytes(4).toString('hex')}`);
+  const env = { GIT_INDEX_FILE: index };
+  const base = ['--git-dir', baseGit, '--work-tree', workspace, ...SAFE];
+  const list = (out: string): string[] => out.split('\0').filter(Boolean).map((p) => p.replace(/\/$/, ''));
+  try {
+    await git(workspace, [...base, 'read-tree', baseSha], env);
+    const untracked = list(await git(workspace, [...base, 'ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z'], env));
+    const modified = list(await git(workspace, [...base, 'diff', '--name-only', '--no-renames', '--no-ext-diff', '-z'], env));
+    return [...new Set([...untracked, ...modified])].sort();
+  } finally {
+    rmSync(index, { force: true });
+  }
+}
+
+/** Files that exist in the work tree and not in the base commit, as paths. Judged with the trusted git directory. */
+export async function addedFiles(baseGit: string, workspace: string, baseSha: string, exclude: string[] = []): Promise<string[]> {
+  const parts = (await captured(baseGit, workspace, baseSha, exclude, ['--name-status', '--no-renames', '-z'])).split('\0').filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) if (parts[i] === 'A') out.push(parts[i + 1]!);
+  return out;
 }
 
 async function captured(baseGit: string, workspace: string, baseSha: string, exclude: string[], diffArgs: string[]): Promise<string> {
   const index = join(baseGit, `capture-index-${randomBytes(4).toString('hex')}`);
   const env = { GIT_INDEX_FILE: index };
   const base = ['--git-dir', baseGit, '--work-tree', workspace, ...SAFE];
-  // `literal` so that a path with a glob character in its name excludes itself and nothing else.
-  const pathspec = ['--', '.', ...exclude.map((p) => `:(exclude,literal)${p}`)];
   try {
     await git(workspace, [...base, 'read-tree', baseSha], env);
+    // A path the repository's own .gitignore covers is never added, and git refuses a pathspec that names one, so those
+    // are dropped from the exclusions. `literal` so that a glob character in a name excludes that path and nothing else.
+    const ignored = new Set<string>();
+    if (exclude.length > 0) {
+      const r = await run('git', [...base, 'check-ignore', '-z', '--stdin'], { cwd: workspace, env: gitEnv({}, env), input: exclude.join('\0') + '\0' });
+      // Exit 1 means "none of them is ignored". Anything else that is not 0 is a real failure.
+      if (r.code !== 0 && r.code !== 1) throw new Error(`git check-ignore failed: ${r.stderr.trim().slice(0, 300)}`);
+      for (const p of r.stdout.split('\0').filter(Boolean)) ignored.add(p);
+    }
+    const pathspec = ['--', '.', ...exclude.filter((p) => !ignored.has(p)).map((p) => `:(exclude,literal)${p}`)];
     await git(workspace, [...base, 'add', '-A', ...pathspec], env);
     return await git(workspace, [...base, 'diff', '--cached', ...diffArgs, baseSha], env);
   } finally {
@@ -239,4 +267,26 @@ export async function changedFiles(repo: string, base: string, head: string): Pr
     const [status = '', path = ''] = line.split('\t');
     return { status, path };
   });
+}
+
+/**
+ * Publishes evidence pictures as their own branch with one parentless commit, and returns that commit. The pull request's
+ * branch is not touched, so its head stays exactly the commit that was verified. The branch name must pass the same push
+ * rule as every other branch the factory creates.
+ */
+export async function pushEvidence(o: { files: { from: string; name: string }[]; workDir: string; url: string; auth?: GitAuth; branch: string; base: string; message: string }): Promise<string> {
+  assertPushable(o.branch, o.base);
+  rmSync(o.workDir, { recursive: true, force: true });
+  mkdirSync(o.workDir, { recursive: true });
+  await git(o.workDir, ['init', '-q']);
+  for (const f of o.files) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(f.name)) throw new Error(`not a safe evidence file name: ${f.name}`);
+    copyFileSync(f.from, join(o.workDir, f.name));
+  }
+  const env = { GIT_AUTHOR_NAME: BOT.name, GIT_AUTHOR_EMAIL: BOT.email, GIT_COMMITTER_NAME: BOT.name, GIT_COMMITTER_EMAIL: BOT.email };
+  await git(o.workDir, [...SAFE, 'add', '-A'], env);
+  await git(o.workDir, [...SAFE, 'commit', '-q', '--no-verify', '-m', redactEmails(o.message)], env);
+  const sha = (await git(o.workDir, ['rev-parse', 'HEAD'])).trim();
+  await pushNewBranch({ repoDir: o.workDir, url: o.url, auth: o.auth, branch: o.branch, base: o.base, sha });
+  return sha;
 }

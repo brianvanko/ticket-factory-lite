@@ -62,20 +62,50 @@ infrastructure failed, `3` the change broke a security policy.
 2. Resolves the repository against the allowlist, then the base branch (below).
 3. Creates a temporary folder, fetches the base branch once, and makes the agent's workspace on a new branch.
 4. Installs dependencies and copies the chosen skills in.
-5. Runs Claude Code headless with explicit tool permissions and no GitHub or Jira credential.
-6. Turns the agent's work into a patch and validates it: protected files, test policy, dependencies, symlinks, secrets.
-7. Builds a clean candidate (base commit + validated patch) and runs on it, itself:
+5. **Plans** (a read-only agent run): which files, which steps, what "done" means. The plan guides the coder and is shown in the PR.
+6. **Writes the acceptance checks before the code** (a separate agent run, in its own copy): tests taken from the task
+   alone. The factory keeps the files that fail on the base commit and never shows them to the coder.
+7. Runs Claude Code headless as the coder, with explicit tool permissions and no GitHub or Jira credential.
+8. Turns the agent's work into a patch and validates it: protected files, test policy, dependencies, symlinks, secrets.
+9. Builds a clean candidate (base commit + validated patch) and runs on it, itself:
    - **Deterministic verification**: every command of the repository's profile; the result is the exit code.
    - **Black-box verification**: starts the application, waits for readiness, runs journeys in a real browser
      (Playwright) and over HTTP, validates API responses against the OpenAPI document.
-   - **Hidden acceptance**: cases the agent never sees, kept outside its workspace.
+   - **Hidden acceptance**: the checks from step 6, plus any cases a person wrote. The coder never sees either.
    - **Independent review**: a second Claude Code run with read-only tools, a reviewer brief and a structured verdict.
-8. If any mandatory gate failed, sends the failures back to the agent and repeats **every** gate. At most three repairs.
-9. Pushes the verified commit to `factory/<task>-<run id>` and opens a **draft** PR against the selected base.
-10. Comments on the Jira ticket if that is switched on, writes the report and evidence, deletes the temporary folder.
+10. If any mandatory gate failed, sends the failures back to the agent and repeats **every** gate. At most three repairs.
+11. Pushes the verified commit to `factory/<task>-<run id>` and opens a **draft** PR against the selected base.
+12. Comments on the Jira ticket if that is switched on, writes the report and evidence, deletes the temporary folder.
 
 A gate that cannot run (the application does not start, the browser is missing, the reviewer returns nothing usable) is
 reported as a failure of that gate. It is never skipped in silence and never counted as passed.
+
+## Who decides what "done" means
+
+The agent that writes the code never sets the bar it is judged by. Four separate agent runs take part, and the factory,
+not any agent, decides pass or fail from exit codes:
+
+| Run | Sees | Produces | Can it change the code? |
+|---|---|---|---|
+| Planner | The task, the base commit | A plan | No (read-only tools) |
+| Acceptance author | The task, the base commit. Not the plan, not the change | New test files, in its own copy | Its copy is thrown away |
+| Coder | The task, the plan. Never the acceptance checks | The change, with its own tests | Yes: that is its job |
+| Reviewer | The task, the diff, the factory's evidence | A verdict, findings, the diagram | No (read-only tools) |
+
+What the factory does with the acceptance author's files:
+
+- Only **new** files under the repository's test paths count. Anything else it did in its copy is ignored.
+- Each file is run on a clean copy of the **base commit**. One that passes there proves nothing and is thrown away. With
+  pytest, one that cannot even be loaded is thrown away too, so a broken file cannot block every attempt.
+- The kept files are run on every candidate, each as its own hidden case. When one fails, the coder is told its
+  plain-word title (which restates the task), never its code.
+- They are not committed anywhere. After the run they are in the artifacts under `acceptance-generated/`, and the PR
+  lists what each one checked, so the reviewer sees the bar that was applied.
+
+This is fully automatic, and it is an agent's reading of the ticket: independent of the coder, weaker than a person's
+own cases. For tickets that matter, add your own under `acceptance/` (below); both kinds run together. Switch the two
+steps off per run with `--no-plan` and `--no-acceptance-author`, or in the registry with `agent.plan` and
+`agent.acceptanceAuthor`. The acceptance author needs the profile's `testFiles` command.
 
 ## The registry
 
@@ -155,6 +185,22 @@ It reads `package.json`, lockfiles, CI workflows, Dockerfiles, Compose files, th
 configuration and OpenAPI documents, and prints a **proposed** profile with notes on what it guessed. It runs nothing,
 registers nothing and grants nothing. A person reviews the proposal, saves it under `profiles/` and adds the repository
 to the registry in a reviewed commit.
+
+Two options do more of the work, on request, because they run the repository's own commands on this machine:
+
+```sh
+npm run factory -- onboard --repo owner/name --prove --out-dir proposals/name     # try every proposed command
+npm run factory -- onboard --repo owner/name --agent --out-dir proposals/name     # let an agent work it out
+```
+
+- `--prove` runs every proposed command, and starts the application if the profile says how, on a clean copy of the
+  base commit. A command that does not pass there is kept as optional, never as mandatory by assumption.
+- `--agent` gives the job to an onboarding agent. It follows the method of pstack's `create-verification-skill` (find
+  out how the application is launched, driven and observed; map the top features; prove it by running it), tries
+  commands in a throwaway copy, and answers with a profile **and browser and API journeys**. The factory then proves
+  that answer on a second, clean copy. Journeys that do not pass on today's code are left out. Unlike the pstack skill
+  as written, nothing is added to the target repository: the result is `profile.yaml`, `journeys/*.json` and a
+  `PROPOSAL.md` with the proof, for a person to review and copy into this repository.
 
 ## Branching
 
@@ -359,6 +405,10 @@ with a spend limit; never put production credentials in a profile's `env` or in 
 - In `host` verification mode hidden test files run with the network attached (the report says so), and the hidden
   cases are on the same disk as the agent.
 - One repository per task. No multi-repository coordination.
+- The acceptance author writes test files only, not browser journeys. A bad generated check (one that fails for a
+  reason the task does not justify) can block a correct change; the PR shows every check so this can be seen, and
+  `--no-acceptance-author` reruns without them.
+- Planning and acceptance authoring add two agent runs and, in host mode, two more dependency installs per run.
 - Black-box verification starts one application with one command. An application that needs a database or other
   services must bring them up in its `start` command with test data.
 - The budget uses the CLI's own cost estimate, which can overshoot by one response.
@@ -380,9 +430,11 @@ src/claude.ts                 Claude Code wrapper (host)
 src/sandbox.ts                Claude Code in a container, with the per-run proxies
 src/github.ts                 GitHub App token, draft PR
 src/sources/                  manual.ts, jira.ts
-src/verification/             runner, bench, journeys, browser, api, acceptance, reviewer
+src/verification/             runner, bench, journeys, browser, api, acceptance, author, reviewer
+src/plan.ts                   the planning step
+src/diagram.ts                the diagram in the pull request
 src/report.ts                 report, PR body, ticket comment, redaction of artifacts
-agents/                       coder and reviewer briefs
+agents/                       planner, acceptance author, coder, reviewer and onboarding briefs
 skills/                       centrally maintained skills
 profiles/                     shared verification profiles
 journeys/, acceptance/        black-box journeys and hidden cases, per repository

@@ -25,6 +25,8 @@ export const ReviewSchema = z.object({
   reliedOn: z.array(z.string()).default([]),
   findings: z.array(FindingSchema).default([]),
   criteria: z.array(z.object({ criterion: z.string(), verdict: z.enum(['met', 'not_met', 'cannot_tell']), evidence: z.string().default('') })).default([]),
+  /** A Mermaid flowchart of the parts the change touches. An illustration for the pull request; it is cleaned before use. */
+  diagram: z.string().optional(),
 });
 export type Review = z.infer<typeof ReviewSchema>;
 
@@ -61,6 +63,7 @@ export const REVIEW_JSON_SCHEMA = {
         properties: { criterion: { type: 'string' }, verdict: { type: 'string', enum: ['met', 'not_met', 'cannot_tell'] }, evidence: { type: 'string' } },
       },
     },
+    diagram: { type: 'string' },
   },
 } as const;
 

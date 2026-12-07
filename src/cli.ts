@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -8,7 +8,8 @@ import { ConfigError, loadConfig, loadProfile, remoteUrl, resolveRepository, typ
 import { runFactory } from './factory.js';
 import { gitAuth, gitEnv, newRunId, type GitAuth } from './git.js';
 import { GitHub, githubCredential, type GithubCredential } from './github.js';
-import { inspectRepository, renderProposal } from './onboard.js';
+import { agentProposal, inspectRepository, proveProposal, renderProof, renderProposal, writeProposal, type Proof } from './onboard.js';
+import type { Journey } from './verification/journeys.js';
 import { DockerClaude } from './sandbox.js';
 import { JIRA_KEY, jiraClientFromEnv, jiraReporter, mockIssue, normalizeIssue, type Reporter } from './sources/jira.js';
 import { manualTask } from './sources/manual.js';
@@ -40,11 +41,18 @@ const HELP = `ticket-factory-lite: one task, one ephemeral run, one verified dra
     --allow-duplicate            open a PR even if this ticket already has an open factory PR
     --acceptance <dir>           root of hidden acceptance cases (default: ./acceptance or FACTORY_ACCEPTANCE_DIR)
     --artifacts <dir>            where to write the report and evidence (default: ./artifacts/<task>-<run>)
+    --no-plan                    skip the planning step (on by default: agent.plan in the registry)
+    --no-acceptance-author       skip the agent that writes acceptance checks before the code (agent.acceptanceAuthor)
     --keep-workspace             do not delete the temporary run folder (debugging)
     --config <file>              registry file (default: ./repositories.yaml or FACTORY_CONFIG)
 
-  factory onboard --path <checkout> | --repo <owner/name> [--out <file>]
-      Inspect a repository and print a PROPOSED verification profile. Runs nothing, registers nothing.
+  factory onboard --path <checkout> | --repo <owner/name> [--out <file>] [--out-dir <dir>]
+      Inspect a repository and print a PROPOSED verification profile. Registers nothing.
+        (no option)   read the repository's files only; run nothing
+        --prove       also run every proposed command on a clean copy, on this machine, and report what passes
+        --agent       let an onboarding agent work out the commands and write browser and API journeys by trying them
+                      in a throwaway copy; the factory then proves its answer on a clean copy (implies --prove)
+        --out-dir     write profile.yaml, journeys/*.json and PROPOSAL.md for review
 
   factory check [--config <file>]
       Validate the registry and every profile it uses.
@@ -81,6 +89,7 @@ async function cmdRun(argv: string[]): Promise<number> {
       'jira-report': { type: 'boolean' }, 'no-jira-report': { type: 'boolean' }, 'github-auth': { type: 'string' },
       'allow-dependency-changes': { type: 'boolean' }, 'test-changes': { type: 'string' }, 'allow-duplicate': { type: 'boolean' },
       acceptance: { type: 'string' }, artifacts: { type: 'string' }, 'keep-workspace': { type: 'boolean' }, config: { type: 'string' },
+      'no-plan': { type: 'boolean' }, 'no-acceptance-author': { type: 'boolean' },
     },
     strict: true,
   });
@@ -159,6 +168,8 @@ async function cmdRun(argv: string[]): Promise<number> {
         testChanges: testChanges as 'allow' | 'add-only' | 'none' | undefined,
         allowDuplicate: v['allow-duplicate'],
         keepWorkspace: v['keep-workspace'],
+        ...(v['no-plan'] ? { plan: false } : {}),
+        ...(v['no-acceptance-author'] ? { acceptanceAuthor: false } : {}),
       },
       {
         config,
@@ -184,23 +195,67 @@ async function cmdRun(argv: string[]): Promise<number> {
 }
 
 async function cmdOnboard(argv: string[]): Promise<number> {
-  const { values: v } = parseArgs({ args: argv, options: { path: { type: 'string' }, repo: { type: 'string' }, out: { type: 'string' }, config: { type: 'string' }, 'github-auth': { type: 'string' } }, strict: true });
+  const { values: v } = parseArgs({
+    args: argv,
+    options: { path: { type: 'string' }, repo: { type: 'string' }, out: { type: 'string' }, 'out-dir': { type: 'string' }, agent: { type: 'boolean' }, prove: { type: 'boolean' }, model: { type: 'string' }, config: { type: 'string' }, 'github-auth': { type: 'string' } },
+    strict: true,
+  });
   if ((v.path === undefined) === (v.repo === undefined)) fail('give --path <checkout> or --repo <owner/name>');
-  let dir = v.path ? resolve(v.path) : '';
-  let temp: string | null = null;
-  const name = v.repo ?? dir;
+  const log = (m: string): void => console.error(`[factory] ${scrub(m)}`);
+  const temp = mkdtempSync(join(tmpdir(), 'tfl-onboard-'));
+  const name = v.repo ?? `<owner>/${basename(resolve(v.path!))}`;
   try {
+    // A read-only look: a shallow clone, or a copy of the checkout, in a temporary folder that is deleted afterwards.
+    // This does not add the repository to the allowlist.
+    const work = join(temp, 'work');
     if (v.repo) {
       if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(v.repo)) fail('--repo is owner/name');
-      // Read-only, shallow, into a temporary folder that is deleted. This does not add the repository to the allowlist.
       const gitUrl = existsSync(resolve(v.config ?? 'repositories.yaml')) ? loadConfig(v.config).registry.github.gitUrl : 'https://github.com';
       const token = process.env.FACTORY_GITHUB_TOKEN ?? (v['github-auth'] === 'gh' ? (await run('gh', ['auth', 'token'])).stdout.trim() : '');
-      temp = mkdtempSync(join(tmpdir(), 'tfl-onboard-'));
-      const r = await run('git', ['clone', '-q', '--depth', '1', `${gitUrl.replace(/\/$/, '')}/${v.repo}.git`, temp], { env: gitEnv(token ? gitAuth(`${gitUrl.replace(/\/$/, '')}/`, token) : {}), timeoutMs: 300_000 });
+      const r = await run('git', ['clone', '-q', '--depth', '1', `${gitUrl.replace(/\/$/, '')}/${v.repo}.git`, work], { env: gitEnv(token ? gitAuth(`${gitUrl.replace(/\/$/, '')}/`, token) : {}), timeoutMs: 300_000 });
       if (r.code !== 0) fail(`could not clone ${v.repo}: ${r.stderr.trim().slice(-300)}`);
-      dir = temp;
-    } else if (!existsSync(dir)) fail(`${dir} does not exist`);
-    const text = renderProposal(inspectRepository(dir), v.repo ?? `<owner>/${basename(name)}`);
+    } else {
+      const src = resolve(v.path!);
+      if (!existsSync(src)) fail(`${src} does not exist`);
+      const skip = new Set(['node_modules', '.git', '.venv', 'dist', 'build', '.next', 'coverage', 'artifacts']);
+      cpSync(src, work, { recursive: true, filter: (p) => !skip.has(basename(p)) });
+    }
+    // A second, untouched copy: whatever the agent did to its own copy cannot colour the proof.
+    const clean = join(temp, 'clean');
+    cpSync(work, clean, { recursive: true });
+
+    const found = inspectRepository(work);
+    let profile = found.profile;
+    let journeys: Journey[] = [];
+    const notes = [...found.notes];
+    if (v.agent) {
+      // The agent starts the repository's own commands on this machine. Only on request, and with model access only.
+      const config = loadConfig(v.config);
+      log('onboarding agent: working out how the repository is verified (this runs its commands here)');
+      const a = await agentProposal(new HostClaude(), config.root, work, { model: v.model ?? config.registry.agent.model, maxTurns: config.registry.agent.maxTurns, timeoutMs: config.registry.agent.timeoutMinutes * 60_000, logFile: join(temp, 'onboarder.jsonl') });
+      log(`onboarding agent finished ($${a.costUsd.toFixed(2)} by the CLI's estimate)`);
+      if (a.proposal) {
+        profile = a.proposal.profile;
+        journeys = a.proposal.journeys;
+        notes.unshift('The commands and journeys below were proposed by an agent that tried them in a throwaway copy.', ...a.proposal.notes);
+      } else notes.unshift(`The onboarding agent gave no usable proposal (${a.problem}). What follows is read from the repository's files only.`);
+    }
+    let proof: Proof | undefined;
+    const outDir = v['out-dir'] ? resolve(v['out-dir']) : undefined;
+    if (v.agent || v.prove) {
+      log('proving the proposal on a clean copy of the base commit');
+      proof = await proveProposal(profile, journeys, clean, outDir ?? join(temp, 'proof-artifacts'));
+      profile = proof.proved.profile;
+      journeys = proof.proved.journeys;
+    }
+    if (outDir) {
+      if (existsSync(join(outDir, 'profile.yaml'))) fail(`${outDir} already holds a proposal; nothing was written`);
+      const files = writeProposal(outDir, name, profile, journeys, notes, proof);
+      console.error(`[factory] proposal written to ${outDir}: ${files.join(', ')}. Review it before use.`);
+      console.log(readFileSync(join(outDir, 'PROPOSAL.md'), 'utf8'));
+      return 0;
+    }
+    const text = [renderProposal({ profile, notes, suggestedBase: found.suggestedBase }, name), ...(proof ? [renderProof(proof).replace(/^/gm, '# ')] : []), ...(journeys.length ? ['# Proposed journeys (use --out-dir to get them as files):', ...journeys.map((j) => `#   ${j.name}`)] : [])].join('\n');
     if (v.out) {
       if (existsSync(v.out)) fail(`${v.out} exists; nothing was written`);
       writeFileSync(v.out, text);
@@ -208,7 +263,7 @@ async function cmdOnboard(argv: string[]): Promise<number> {
     } else console.log(text);
     return 0;
   } finally {
-    if (temp) rmSync(temp, { recursive: true, force: true });
+    rmSync(temp, { recursive: true, force: true });
   }
 }
 

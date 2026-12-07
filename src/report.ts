@@ -2,6 +2,8 @@
 // Only what the factory itself ran or observed is stated as fact. The agent's own account is labelled as such.
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DIAGRAM_CLASSES, filesDiagram, safeDiagram } from './diagram.js';
+import type { Plan } from './plan.js';
 import type { SealedResult } from './verification/acceptance.js';
 import { apiSummary } from './verification/api.js';
 import type { BlackboxResult } from './verification/browser.js';
@@ -43,6 +45,8 @@ export interface RoundRecord {
   acceptance?: SealedResult;
   /** False when hidden test files ran with the network attached (host verification). */
   acceptanceIsolated?: boolean;
+  /** Result of each agent-written acceptance check in this round, by its plain-word title. */
+  generatedResults?: { title: string; passed: boolean | null }[];
   review?: { valid: boolean; passed: boolean; review: Review | null; problems: string[]; attempts: number };
   gates: GateSummary[];
   passed: boolean;
@@ -64,6 +68,12 @@ export interface RunReport {
   durationMs: number;
   modes: { agent: string; verification: string; modelAccess: string; localOnly: boolean; dryRun: boolean };
   notes: string[];
+  /** The plan written before the code, when the planning step ran. */
+  plan?: Plan;
+  /** Acceptance checks an agent wrote from the task before the code existed, and what became of each file. */
+  generatedAcceptance?: { checks: { path: string; titles: string[]; kept: boolean; reason: string }[]; note?: string };
+  /** Set when the change touches user interface files: the pictures shown in the pull request, or why there are none. */
+  ui?: { changed: boolean; screenshots: { caption: string; src: string }[]; note?: string };
   startedAt: string;
   finishedAt: string;
   /** Where the run's artifacts can be opened: a link to the Actions run, or a local folder. */
@@ -109,77 +119,142 @@ function sealedLine(s: SealedResult | undefined, isolated?: boolean): string {
 
 const lastRound = (r: RunReport): RoundRecord | undefined => r.rounds[r.rounds.length - 1];
 
-/** The body of the draft pull request. Everything in it is redacted again by the code host adapter before it is posted. */
+const fold = (summary: string, body: string[]): string[] => ['<details>', `<summary>${summary}</summary>`, '', ...body, '', '</details>', ''];
+
+/** The agent's own summary, made to sit inside a section: its headings become bold lines, and it is cut at a paragraph. */
+function tidySummary(text: string, max = 1600): string {
+  const flat = text.trim().replace(/^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/gm, '**$1**');
+  if (flat.length <= max) return flat;
+  const cut = flat.lastIndexOf('\n\n', max);
+  return `${flat.slice(0, cut > max / 2 ? cut : max).trimEnd()}\n\n_(shortened; the full text is in the run's artifacts)_`;
+}
+
+function glance(round: RoundRecord): string[] {
+  const all = [...round.setup, ...round.checks];
+  const row = (name: GateSummary['name']): GateSummary | undefined => round.gates.find((g) => g.name === name);
+  const icon = (s: string | undefined): string => (s === 'passed' ? '✅' : s === 'not_configured' ? '➖' : '❌');
+  const bb = round.blackbox;
+  const api = bb?.journeys ? apiSummary(bb.journeys.results) : undefined;
+  const acc = round.acceptance;
+  const rv = round.review?.review;
+  const gen = round.generatedResults?.length ?? 0;
+  return [
+    '| | Check | Result |',
+    '|---|---|---|',
+    `| ${icon(row('policy')?.status)} | Change policy | ${round.files.length} file(s); no protected file, dependency or test rule broken |`,
+    `| ${icon(row('deterministic')?.status)} | Commands the factory ran | ${all.filter((c) => c.status === 'passed').length} of ${all.length} passed |`,
+    `| ${icon(row('blackbox')?.status)} | Browser and API | ${!bb || bb.status === 'not_configured' ? 'not configured for this repository' : api && bb.journeys?.results.length ? `${bb.journeys.results.filter((j) => j.passed).length} of ${bb.journeys.results.length} journeys passed (${api.browserJourneys} in a browser, ${api.httpJourneys} over HTTP)` : esc(bb.detail)} |`,
+    `| ${icon(row('acceptance')?.status)} | Acceptance checks hidden from the coder | ${!acc || acc.status === 'none' ? 'none exist for this task' : `${acc.passed} of ${acc.total} passed${gen ? ` (${gen} written from the ticket by a separate agent before the code${acc.total > gen ? `, ${acc.total - gen} by a person` : ''})` : ''}`} |`,
+    `| ${icon(row('review')?.status)} | Independent review | ${rv ? `${rv.verdict.replace(/_/g, ' ')}${rv.findings.length ? `, ${rv.findings.length} finding(s) below` : ', no findings'}` : 'not required by the profile'} |`,
+  ];
+}
+
+/**
+ * The body of the draft pull request: the result and the shape of the change first, the long text folded away.
+ * Everything in it is redacted again by the code host adapter before it is posted.
+ */
 export function renderPrBody(r: RunReport): string {
   const round = lastRound(r)!;
   const review = round.review?.review;
   const optionalFailed = round.checks.filter((c) => !c.mandatory && c.status !== 'passed');
-  const minor = (review?.findings ?? []).filter((f) => f.severity === 'minor' || f.severity === 'info');
+  const drawn = safeDiagram(review?.diagram);
+  const gen = round.generatedResults?.length ?? 0;
   const limitations = [
     ...r.notes,
     ...optionalFailed.map((c) => `Optional check \`${c.command}\` did not pass (${mark(c.status)}).`),
-    ...(round.acceptance?.status === 'none' ? ['No hidden acceptance cases exist for this task, so acceptance rests on the checks and the review below.'] : []),
+    ...(round.acceptance?.status === 'none' ? [`No acceptance checks hidden from the coder exist for this task${r.generatedAcceptance?.note ? ` (${r.generatedAcceptance.note})` : ''}, so acceptance rests on the commands and the review.`] : []),
+    ...(gen > 0 && (round.acceptance?.total ?? 0) === gen ? ['The acceptance checks were written by an agent from the ticket. They are independent of the coder, but they are an agent\'s reading of the ticket, not a person\'s.'] : []),
     ...(round.blackbox?.status === 'not_configured' ? ['The repository profile defines no application to start, so no browser or API verification ran.'] : []),
+    ...(round.acceptanceIsolated === false ? ['The hidden test files ran with the network attached (host verification).'] : []),
   ];
+  const ui = r.ui;
   return [
-    `## ${r.task.title}`,
+    r.task.url ? `**[${r.task.id}](${r.task.url})** · ${r.task.title}` : `**${r.task.id}** · ${r.task.title}`,
     '',
-    r.task.url ? `Ticket: [${r.task.id}](${r.task.url})` : `Task: ${r.task.id} (submitted by hand)`,
+    '> Written by an AI agent and verified by Ticket Factory Lite. This is a draft: a person reviews and merges it, and the repository\'s own CI still decides.',
     '',
-    '> This pull request was written by an AI agent and verified by Ticket Factory Lite. It is a draft: a person reviews and merges it. The repository\'s own CI still decides.',
+    '### At a glance',
     '',
-    '### Original task',
+    ...glance(round),
     '',
-    r.task.description.slice(0, 6000),
+    `${round.files.length} file(s) changed: ${round.files.slice(0, 12).map((f) => `\`${f.path}\``).join(', ')}${round.files.length > 12 ? ', …' : ''}. Repair attempts: ${r.repairAttempts} of ${r.repairLimit}.`,
+    ...(r.base?.advancedTo ? ['', `**The base branch moved during the run** to \`${short(r.base.advancedTo)}\`. Nothing was rebased or merged.`] : []),
     '',
-    '### What changed (the agent\'s own account, not evidence)',
+    '### How the change fits',
     '',
-    round.agent.summary.slice(0, 3000) || '(the agent left no summary)',
+    '```mermaid',
+    drawn ?? filesDiagram(round.files),
+    ...DIAGRAM_CLASSES.map((c) => `  ${c}`),
+    '```',
     '',
-    `Files: ${round.files.map((f) => `\`${f.path}\``).join(', ')}`,
+    drawn
+      ? '_Solid orange outline: changed. Dashed green outline: new. Drawn by the reviewing agent from the diff; an illustration, not evidence._'
+      : '_Solid orange outline: changed. Dashed green outline: new. The reviewer drew no diagram, so this one only lists the changed files._',
     '',
-    '### Acceptance criteria',
+    ...(ui?.changed
+      ? [
+          '### Screenshots',
+          '',
+          ...(ui.screenshots.length
+            ? ui.screenshots.flatMap((s) => [`<img src="${s.src}" alt="${s.caption.replace(/"/g, "'")}" width="720">`, '', `_${s.caption}_`, ''])
+            : [`This change touches user interface files, but there is no screenshot: ${ui.note ?? 'no browser journey ran'}.`, '']),
+          ...(ui.screenshots.length ? ['_Taken by the factory in a real browser, on the verified commit._', ''] : []),
+        ]
+      : []),
+    '### What changed',
     '',
-    ...(r.task.acceptanceCriteria.length === 0
-      ? ['None were given with the task.']
-      : review && review.criteria.length > 0
-        ? ['| Criterion | Reviewer\'s verdict | Looked at |', '|---|---|---|', ...review.criteria.map((c) => `| ${esc(c.criterion).slice(0, 200)} | ${c.verdict.replace(/_/g, ' ')} | ${esc(c.evidence).slice(0, 160)} |`)]
-        : r.task.acceptanceCriteria.map((c) => `- ${c}`)),
+    '_The agent\'s own account. Not evidence._',
     '',
-    sealedLine(round.acceptance, round.acceptanceIsolated),
+    tidySummary(round.agent.summary) || '(the agent left no summary)',
     '',
-    '### Branches',
-    '',
-    `- Base branch: \`${r.base?.branch}\` (${r.base?.selectedBecause})`,
-    `- Base commit: \`${r.base?.sha}\``,
-    `- Verified commit: \`${round.candidateSha}\` on \`${r.branch}\``,
-    ...(r.base?.advancedTo ? [`- **The base branch moved during the run** to \`${short(r.base.advancedTo)}\`. Nothing was rebased or merged; CI and the reviewer decide whether an update is needed.`] : []),
-    '',
-    '### Verification the factory ran itself on the verified commit',
-    '',
-    ...checksTable([...round.setup, ...round.checks]),
-    '',
-    '### Browser and API verification',
-    '',
-    ...blackboxLines(round.blackbox),
-    '',
+    ...(r.task.acceptanceCriteria.length
+      ? [
+          '### Acceptance criteria',
+          '',
+          ...(review && review.criteria.length > 0
+            ? ['| Criterion | Reviewer\'s verdict | Looked at |', '|---|---|---|', ...review.criteria.map((c) => `| ${esc(c.criterion).slice(0, 200)} | ${c.verdict === 'met' ? '✅ met' : c.verdict === 'not_met' ? '❌ not met' : '❔ cannot tell'} | ${esc(c.evidence).slice(0, 160)} |`)]
+            : r.task.acceptanceCriteria.map((c) => `- ${c}`)),
+          '',
+        ]
+      : []),
     '### Independent review',
     '',
     ...(review
-      ? [`Verdict: **${review.verdict.replace(/_/g, ' ')}**. ${review.summary}`, `Rests on: ${review.reliedOn.map((id) => `\`${id}\``).join(', ') || 'nothing cited'}`, ...(review.findings.length ? ['', ...findingsList(review.findings)] : ['', 'No findings.'])]
+      ? [`**${review.verdict === 'approve' ? 'Approved' : 'Changes requested'}.** ${review.summary}`, ...(review.findings.length ? ['', ...findingsList(review.findings)] : []), '', `_Rests on: ${review.reliedOn.map((id) => `\`${id}\``).join(', ') || 'nothing cited'}._`]
       : [round.review ? `The review could not be used: ${round.review.problems.join('; ')}` : 'The profile does not require a review, so none ran.']),
-    '',
-    '### Run',
-    '',
-    `- Repair attempts: ${r.repairAttempts} of ${r.repairLimit} allowed`,
-    `- Agent: ${r.modes.agent} mode; verification: ${r.modes.verification} mode; model access: ${r.modes.modelAccess}`,
-    `- Artifacts (logs, evidence, full report): ${r.artifacts}`,
-    `- Run id: \`${r.runId}\``,
     '',
     '### Known limitations',
     '',
-    ...(limitations.length || minor.length ? [...limitations.map((l) => `- ${l}`), ...(minor.length ? [`- ${minor.length} minor or informational review finding(s) above were not sent back for repair.`] : [])] : ['- None recorded.']),
+    ...(limitations.length ? limitations.map((l) => `- ${l}`) : ['- None recorded.']),
     '',
+    '### Details',
+    '',
+    ...fold('Commands the factory ran on the verified commit', checksTable([...round.setup, ...round.checks])),
+    ...fold('Browser and API verification', blackboxLines(round.blackbox)),
+    ...(r.generatedAcceptance
+      ? fold('Acceptance checks written before the code', [
+          '_A separate agent wrote these from the ticket and the base commit alone. The coder never saw them. The factory kept only files that fail on the base commit, and ran the kept ones on the verified commit. The files are in the run\'s artifacts under `acceptance-generated/`._',
+          '',
+          ...(r.generatedAcceptance.checks.length
+            ? r.generatedAcceptance.checks.flatMap((c) => {
+                const result = round.generatedResults?.find((g) => g.title.startsWith(`${c.path}`));
+                return [`- ${!c.kept ? '➖' : result?.passed ? '✅' : result?.passed === false ? '❌' : '❔'} \`${c.path}\`: ${c.kept ? (result?.passed ? 'passed on the verified commit' : result?.passed === false ? 'FAILED on the verified commit' : 'did not run') : `not used: ${c.reason}`}`, ...c.titles.slice(0, 20).map((t) => `  - ${t}`)];
+              })
+            : [`None: ${r.generatedAcceptance.note ?? 'the author left no usable file'}.`]),
+        ])
+      : []),
+    ...(r.plan
+      ? fold('Plan written before the code', [r.plan.summary, '', ...r.plan.steps.map((st, i) => `${i + 1}. ${st}`), ...(r.plan.doneMeans.length ? ['', '**Done means**', ...r.plan.doneMeans.map((d) => `- ${d}`)] : []), ...(r.plan.risks.length ? ['', '**Risks noted**', ...r.plan.risks.map((d) => `- ${d}`)] : [])])
+      : []),
+    ...fold('Original task', [r.task.description.slice(0, 6000)]),
+    ...fold('Branches and run', [
+      `- Base branch: \`${r.base?.branch}\` (${r.base?.selectedBecause}), at \`${r.base?.sha}\``,
+      `- Verified commit: \`${round.candidateSha}\` on \`${r.branch}\``,
+      `- Agent: ${r.modes.agent} mode; verification: ${r.modes.verification} mode; model access: ${r.modes.modelAccess}`,
+      `- Hidden acceptance: ${sealedLine(round.acceptance, round.acceptanceIsolated)}`,
+      `- Artifacts (logs, evidence, full report): ${r.artifacts}`,
+      `- Run id: \`${r.runId}\``,
+    ]),
     `<!-- ticket-factory-lite task=${r.task.id} run=${r.runId} base=${r.base?.branch}@${r.base?.sha} -->`,
   ].join('\n');
 }
@@ -220,6 +295,11 @@ export function renderReport(r: RunReport): string {
     '',
   ];
   if (r.notes.length) out.push('## Notes', '', ...r.notes.map((n) => `- ${n}`), '');
+  if (r.plan) out.push('## Plan written before the code', '', r.plan.summary, '', ...r.plan.steps.map((st, i) => `${i + 1}. ${st}`), '');
+  if (r.generatedAcceptance) {
+    out.push('## Acceptance checks written before the code', '', 'By a separate agent, from the ticket and the base commit alone. The coder never saw them.', '');
+    out.push(...(r.generatedAcceptance.checks.length ? r.generatedAcceptance.checks.flatMap((c) => [`- \`${c.path}\`: ${c.kept ? 'kept' : 'not used'} (${c.reason})`, ...c.titles.slice(0, 20).map((t) => `  - ${t}`)]) : [`None: ${r.generatedAcceptance.note ?? ''}`]), '');
+  }
   for (const round of r.rounds) {
     out.push(`## ${round.n === 0 ? 'Round 0: implementation' : `Round ${round.n}: repair attempt ${round.n}`} (${round.passed ? 'all mandatory gates passed' : 'not passed'})`, '');
     out.push('| Gate | Result | Detail |', '|---|---|---|', ...round.gates.map((g) => `| ${g.name} | ${mark(g.status)} | ${esc(g.detail).slice(0, 300)} |`), '');
@@ -245,7 +325,8 @@ export function renderTicketComment(r: RunReport): string {
   const round = lastRound(r);
   const lines = [`Ticket Factory Lite, run ${r.runId}: ${HEADLINE[r.status]}.`];
   if (r.pullRequest) lines.push(`Draft pull request: ${r.pullRequest.url} (into ${r.pullRequest.base})`);
-  if (r.reason) lines.push(r.reason);
+  // One line of the reason: an infrastructure error can be a long command line with local paths in it.
+  if (r.reason) lines.push(r.status === 'infra_error' ? `${r.reason.split('\n')[0]!.replace(/\/(?:private\/)?(?:var|tmp)\/\S+/g, '<temporary folder>').slice(0, 300)} (details are in the run's artifacts)` : r.reason);
   if (round) {
     lines.push(`Gates in the last round: ${round.gates.map((g) => `${g.name} ${mark(g.status)}`).join(', ')}.`);
     const all = [...round.setup, ...round.checks];

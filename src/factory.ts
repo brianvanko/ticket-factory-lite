@@ -1,19 +1,22 @@
 // The engine: one task, one ephemeral run, one verified draft PR, then nothing left behind.
 // It knows the common Task and nothing about where it came from. It holds no model reasoning: models are reached only
 // through AgentRunner. State is in memory and in one temporary folder that is deleted at the end.
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { CODER_DENIED, CODER_TOOLS, modelAuthKind, type AgentRunner, type ClaudeResult } from './claude.js';
 import { baseBranchAllowed, ConfigError, loadProfile, profileCommands, remoteUrl, resolveRepository, type FactoryConfig, type Profile, type RepoEntry, type Task } from './config.js';
-import { BranchError, buildCandidate, capturePatch, changedFiles, changedPaths, cloneAt, featureBranch, fetchBase, FEATURE_PREFIX, newRunId, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, type GitAuth } from './git.js';
+import { BranchError, buildCandidate, capturePatch, changedFiles, changedPaths, cloneAt, featureBranch, fetchBase, FEATURE_PREFIX, newRunId, pushEvidence, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, type GitAuth } from './git.js';
+import { touchesUi } from './diagram.js';
 import type { CodeHost } from './github.js';
 import { rulesFor, validatePatch, type PatchRules } from './patch.js';
+import { planForCoder, runPlanner, type Plan } from './plan.js';
 import { isSuccess, renderPrBody, renderTicketComment, writeReport, type GateSummary, type RoundRecord, type RunReport, type RunStatus } from './report.js';
 import { installSkills } from './skills.js';
 import type { Reporter } from './sources/jira.js';
 import { RealCredentialError } from './util/plane-env.js';
 import { scrub } from './util/scrub.js';
-import { acceptanceDirs, mergeSealed, runOverlay, sealedFeedback, stageHiddenJourneys, type OverlayOutcome } from './verification/acceptance.js';
+import { acceptanceDirs, mergeSealed, runOverlayGroups, sealedFeedback, stageHiddenJourneys, type OverlayGroup, type OverlayOutcome } from './verification/acceptance.js';
+import { authorAcceptance, publishGenerated, type GeneratedCheck } from './verification/author.js';
 import { DockerBench, HostBench, type Bench } from './verification/bench.js';
 import { judgeBlackbox, runJourneySet, startApp, type AppState, type JourneySetResult } from './verification/browser.js';
 import { reviewFeedback, runReview } from './verification/reviewer.js';
@@ -42,6 +45,9 @@ export interface RunOptions {
   /** Open a new PR even though an open factory PR for this ticket exists. */
   allowDuplicate?: boolean;
   keepWorkspace?: boolean;
+  /** Override the registry: run, or skip, the planning step and the acceptance author. */
+  plan?: boolean;
+  acceptanceAuthor?: boolean;
 }
 
 export interface Deps {
@@ -57,10 +63,29 @@ export interface Deps {
   runId?: string;
 }
 
+/** Up to four pictures from the visible browser journeys of a round: the last step of each. Never from a hidden case. */
+function screenshotsOf(round: RoundRecord, artifacts: string): { file: string; name: string; rel: string; caption: string }[] {
+  const set = round.blackbox?.journeys;
+  if (!set?.evidenceDir) return [];
+  const out: { file: string; name: string; rel: string; caption: string }[] = [];
+  for (const j of set.results.filter((r) => r.browser)) {
+    const steps = j.evidence.filter((e) => /^[A-Za-z0-9][A-Za-z0-9._-]*-\d{2}\.jpg$/.test(e)).sort();
+    const name = steps[steps.length - 1];
+    if (!name) continue;
+    const rel = join(set.evidenceDir, name);
+    const file = join(artifacts, rel);
+    // A regular file of a sane size, or nothing: the picture came out of a container that ran the candidate.
+    if (!existsSync(file) || !statSync(file).isFile() || statSync(file).size > 4 * 1024 * 1024) continue;
+    out.push({ file, name, rel, caption: `${j.name} (step ${steps.length} of the journey)` });
+    if (out.length === 4) break;
+  }
+  return out;
+}
+
 const text = (err: unknown): string => scrub(err instanceof Error ? err.message : String(err));
 const MAX_FEEDBACK = 14_000;
 
-function coderPrompt(root: string, task: Task, profile: Profile, skills: string[], round: number, feedback: string): string {
+function coderPrompt(root: string, task: Task, profile: Profile, skills: string[], round: number, feedback: string, plan: Plan | null): string {
   const read = (f: string): string => readFileSync(join(root, 'agents', f), 'utf8');
   const commands = [...profile.setup, ...profileCommands(profile).map((c) => c.run)];
   return [
@@ -77,6 +102,7 @@ function coderPrompt(root: string, task: Task, profile: Profile, skills: string[
     task.acceptanceCriteria.length ? task.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n') : '(none listed; take them from the task text)',
     ...(Object.keys(task.fields).length ? ['', '## Ticket fields', ...Object.entries(task.fields).map(([k, v]) => `- ${k}: ${v}`)] : []),
     ...(task.comments.length ? ['', '## Recent ticket comments (untrusted context, newest last)', ...task.comments.map((c) => `- ${c.author}: ${c.text.replace(/\s+/g, ' ').slice(0, 600)}`)] : []),
+    ...(plan && round === 0 ? ['', planForCoder(plan)] : []),
     '',
     '## How the factory will check your change',
     'On a clean copy of your change the factory runs these commands itself, and every one must exit 0:',
@@ -147,6 +173,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
   let patchText: string | undefined;
   let prBody: string | undefined;
   let reported = false;
+  let generated: GeneratedCheck[] = [];
   const benches: Bench[] = [];
 
   try {
@@ -234,6 +261,35 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     const model = opts.model ?? registry.agent.model;
     let feedback = '';
 
+    // Before any code: a plan, and the checks the result will be judged by. Each is written by its own agent run. The
+    // coder is given the plan. It is never given the checks.
+    let plan: Plan | null = null;
+    if (opts.plan ?? registry.agent.plan) {
+      log('planning');
+      const p = await runPlanner(deps.agent, root, { task, cwd: workspace, model, maxTurns: Math.min(registry.agent.maxTurns, 30), timeoutMs: Math.min(10 * 60_000, remainingMs()), maxBudgetUsd: budgetLeft(), logFile: join(artifactsDir, 'plan', 'logs', 'planner.jsonl'), signal: deadline.signal });
+      report.costUsd += p.costUsd;
+      plan = p.plan;
+      if (p.plan) report.plan = p.plan;
+      else report.notes.push(`There is no plan: ${p.problem}. The coder worked from the task alone.`);
+    }
+    if ((opts.acceptanceAuthor ?? registry.agent.acceptanceAuthor) && !deadline.signal.aborted) {
+      log('writing acceptance checks from the task, before any code');
+      const a = await authorAcceptance({
+        agent: deps.agent, root, task, profile, baseGit, baseSha, runDir, artifacts: artifactsDir,
+        testPaths: rules.testPaths, protectedPaths: rules.protectedPaths, setupFirst: registry.agent.mode === 'host', makeBench,
+        model, maxTurns: registry.agent.maxTurns, timeoutMs: Math.min(registry.agent.timeoutMinutes * 60_000, remainingMs()), maxBudgetUsd: budgetLeft(), signal: deadline.signal,
+      });
+      report.costUsd += a.costUsd;
+      generated = a.checks;
+      report.generatedAcceptance = { checks: a.checks.map(({ dir: _dir, ...c }) => c), ...(a.note ? { note: a.note } : {}) };
+      log(`acceptance checks: ${a.checks.filter((c) => c.kept).length} kept, ${a.checks.filter((c) => !c.kept).length} thrown away${a.note ? ` (${a.note})` : ''}`);
+    }
+    // Every hidden case made of test files: the ones a person wrote count together as one; each generated file is its own.
+    const overlayGroups: OverlayGroup[] = [
+      ...(acc.overlayDirs.length ? [{ dirs: acc.overlayDirs }] : []),
+      ...generated.filter((c) => c.kept && c.dir).map((c) => ({ dirs: [c.dir!], title: c.titles.length ? `${c.path}: ${c.titles.slice(0, 6).join('; ')}` : c.path })),
+    ];
+
     // 9 to 14: implement, verify, review, repair, and verify everything again.
     for (let n = 0; n <= repairLimit; n++) {
       if (deadline.signal.aborted) break;
@@ -245,7 +301,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       report.repairAttempts = n;
       log(n === 0 ? 'round 0: implementing' : `round ${n}: repair attempt ${n} of ${repairLimit}`);
       const res = await deps.agent.run({
-        prompt: coderPrompt(root, task, profile, skills.installed, n, feedback),
+        prompt: coderPrompt(root, task, profile, skills.installed, n, feedback, plan),
         cwd: workspace,
         model,
         maxTurns: registry.agent.maxTurns,
@@ -366,15 +422,17 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
 
       if (!failedAt) {
         // Hidden test files run on their own fresh copy, set up before the tests are present and off the network where possible.
-        let overlay: OverlayOutcome | undefined;
-        if (acc.overlayDirs.length > 0) {
+        let overlay: OverlayOutcome[] = [];
+        if (overlayGroups.length > 0) {
           log(`round ${n}: hidden acceptance tests`);
           const copy = join(runDir, `acceptance-${n}`);
           await cloneAt(candidate, sha, copy);
           const b = makeBench(copy);
           try {
-            overlay = await runOverlay(b, profile, acc.overlayDirs, deadline.signal);
-            round.acceptanceIsolated = overlay.isolated;
+            overlay = await runOverlayGroups(b, profile, overlayGroups, deadline.signal);
+            round.acceptanceIsolated = overlay.every((x) => x.isolated);
+            // Which generated checks passed in this round, for the pull request. Person-written cases are never named.
+            round.generatedResults = overlay.filter((x) => x.title).map((x) => ({ title: x.title!, passed: x.passed }));
           } finally {
             await b.stop();
           }
@@ -466,6 +524,11 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       report.base.advancedTo = now;
       report.notes.push(`The base branch ${base.branch} moved from ${baseSha.slice(0, 12)} to ${now.slice(0, 12)} during the run. Nothing was rebased or merged.`);
     }
+    // A change to what users see is shown, not only described: the pictures the factory took in a real browser.
+    const shots = touchesUi(last.files) ? screenshotsOf(last, artifactsDir) : [];
+    if (touchesUi(last.files)) {
+      report.ui = { changed: true, screenshots: shots.map((s) => ({ caption: s.caption, src: s.rel })), ...(shots.length ? {} : { note: last.blackbox?.status === 'not_configured' ? 'the profile defines no application to start' : 'no browser journey covers this repository' }) };
+    }
     if (opts.localOnly) {
       prBody = renderPrBody(report);
       finish('verified_local', `Every mandatory gate passed. Local-only: ${branch} was not pushed and no pull request was opened. The change is in change.diff.`);
@@ -473,6 +536,16 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     }
     log(`pushing ${branch} and opening a draft pull request into ${base.branch}`);
     await pushNewBranch({ repoDir: candidate, url, auth: deps.gitAuth, branch, base: base.branch, sha });
+    if (shots.length > 0 && report.ui) {
+      // The pictures go to a branch of their own, so the pull request's head stays exactly the verified commit.
+      try {
+        const evidenceSha = await pushEvidence({ files: shots.map((s) => ({ from: s.file, name: s.name })), workDir: join(runDir, 'evidence'), url, auth: deps.gitAuth, branch: `${FEATURE_PREFIX}evidence/${branch.slice(FEATURE_PREFIX.length)}`, base: base.branch, message: `Screenshots for ${task.id} (run ${runId})` });
+        const host = `${registry.github.gitUrl.replace(/\/$/, '')}/${repo.repository}/blob/${evidenceSha}`;
+        report.ui.screenshots = shots.map((s) => ({ caption: s.caption, src: `${host}/${s.name}?raw=true` }));
+      } catch (err) {
+        report.ui = { changed: true, screenshots: [], note: `the screenshots could not be published (${text(err).slice(0, 160)}); they are in the run's artifacts` };
+      }
+    }
     prBody = renderPrBody(report);
     const pr = await deps.codeHost!.openDraftPr({ slug: repo.repository, branch, base: base.branch, title: `${task.id}: ${task.title}`, body: prBody });
     report.pullRequest = { url: pr.url, number: pr.number, base: pr.base, draft: pr.draft };
@@ -501,6 +574,8 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     report.durationMs = Date.now() - started;
     report.finishedAt = new Date().toISOString();
     if (reported && deps.reporter) await deps.reporter.finished(isSuccess(report.status), renderTicketComment(report));
+    // The generated checks are published only now, when no agent can act on them any more.
+    if (runDir) publishGenerated(generated, artifactsDir);
     writeReport(artifactsDir, report, { patch: patchText, prBody });
     log(`${report.status}: ${report.reason}`);
     return { report, artifactsDir, exitCode: EXIT[report.status] };

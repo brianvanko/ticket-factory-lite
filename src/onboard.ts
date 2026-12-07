@@ -1,9 +1,19 @@
 // Onboarding: looks at a repository and proposes a verification profile for a person to review. Adapted in spirit from
 // ticket-factory src/onboard.ts (MIT). It reads files and runs nothing. It never registers a repository and never writes
 // into `profiles/` or the registry: the proposal goes to stdout or to a file the person names.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
+import { z } from 'zod';
+import { CODER_DENIED, CODER_TOOLS, extractJson, type AgentRunner } from './claude.js';
+import { parseProfile, type Profile } from './config.js';
+import { slug } from './git.js';
+import { installSkills } from './skills.js';
+import { scrub } from './util/scrub.js';
+import { HostBench } from './verification/bench.js';
+import { runJourneySet, startApp, type AppState, type JourneySetResult } from './verification/browser.js';
+import { JourneySchema, type Journey } from './verification/journeys.js';
+import { runSetup, runVerification, type Check } from './verification/runner.js';
 
 export interface Proposal {
   profile: Record<string, unknown>;
@@ -133,4 +143,180 @@ export function renderProposal(p: Proposal, repository: string): string {
     '#       profile: <the file name you saved this as, without .yaml>',
     '',
   ].join('\n');
+}
+
+// ---- Agent-assisted onboarding, and proof on the base ----
+// An agent may propose the profile and the journeys, using the method of pstack's create-verification-skill. Its answer is
+// untrusted: it is checked against the profile and journey schemas, and then every command and every journey is run by the
+// factory on a clean copy of the repository. What does not pass there is marked or left out, and the proposal says so.
+
+const AgentProposalSchema = z.object({
+  setup: z.array(z.string().min(1)).max(10).default([]),
+  verification: z.array(z.object({ name: z.string().optional(), run: z.string().min(1) })).max(20).default([]),
+  testFiles: z.string().optional(),
+  start: z.string().optional(),
+  readinessUrl: z.string().url().optional(),
+  env: z.record(z.string()).default({}),
+  openapi: z.string().optional(),
+  journeys: z.array(z.unknown()).max(12).default([]),
+  notes: z.array(z.string()).max(30).default([]),
+});
+
+const ONBOARD_JSON_SCHEMA = {
+  type: 'object',
+  required: ['setup', 'verification', 'notes'],
+  properties: {
+    setup: { type: 'array', items: { type: 'string' } },
+    verification: { type: 'array', items: { type: 'object', required: ['run'], properties: { name: { type: 'string' }, run: { type: 'string' } } } },
+    testFiles: { type: 'string' },
+    start: { type: 'string' },
+    readinessUrl: { type: 'string' },
+    env: { type: 'object', additionalProperties: { type: 'string' } },
+    openapi: { type: 'string' },
+    journeys: { type: 'array', items: { type: 'object' } },
+    notes: { type: 'array', items: { type: 'string' } },
+  },
+} as const;
+
+export interface AgentProposal {
+  profile: Record<string, unknown>;
+  journeys: Journey[];
+  notes: string[];
+}
+
+/** Runs the onboarding agent in a throwaway copy and returns its proposal in the factory's own shapes, or why there is none. */
+export async function agentProposal(agent: AgentRunner, root: string, dir: string, o: { model: string; maxTurns: number; timeoutMs: number; logFile: string; signal?: AbortSignal }): Promise<{ proposal: AgentProposal | null; costUsd: number; problem?: string }> {
+  const skills = installSkills(root, ['create-verification-skill', 'principle-prove-it-works'], dir);
+  const prompt = [readFileSync(join(root, 'agents', 'common.md'), 'utf8'), readFileSync(join(root, 'agents', 'onboarder.md'), 'utf8'), skills.installed.length ? `Skills available in .claude/skills: ${skills.installed.join(', ')}.` : ''].join('\n');
+  const res = await agent.run({ prompt, cwd: dir, model: o.model, maxTurns: o.maxTurns, timeoutMs: o.timeoutMs, allowedTools: CODER_TOOLS, disallowedTools: CODER_DENIED, permissionMode: 'acceptEdits', jsonSchema: ONBOARD_JSON_SCHEMA, logFile: o.logFile, signal: o.signal });
+  const costUsd = res.costUsd ?? 0;
+  if (!res.ok) return { proposal: null, costUsd, problem: `the onboarding agent run failed: ${scrub(res.error ?? res.subtype).slice(0, 200)}` };
+  const parsed = AgentProposalSchema.safeParse(res.structured ?? extractJson(res.resultText));
+  if (!parsed.success) return { proposal: null, costUsd, problem: 'the onboarding agent did not answer in the required structure' };
+  const a = parsed.data;
+  const notes = a.notes.map((n) => scrub(n.replace(/\s+/g, ' ').trim()).slice(0, 500));
+  const journeys: Journey[] = [];
+  for (const [i, raw] of a.journeys.entries()) {
+    const j = JourneySchema.safeParse(raw);
+    if (j.success) journeys.push(j.data);
+    else notes.push(`Journey ${i + 1} from the agent was not in the journey format and was left out (${j.error.issues[0]?.path.join('.') ?? ''}: ${j.error.issues[0]?.message ?? 'invalid'}).`);
+  }
+  const profile: Record<string, unknown> = { setup: a.setup, verification: a.verification.map((v) => (v.name ? { name: v.name, run: v.run } : v.run)) };
+  if (a.testFiles) profile.testFiles = a.testFiles;
+  if (a.start && a.readinessUrl) {
+    profile.start = a.start;
+    profile.readiness = { url: a.readinessUrl, timeoutSeconds: 120 };
+  } else if (a.start || a.readinessUrl) notes.push('The agent gave a start command or a readiness URL but not both, so neither was used.');
+  if (Object.keys(a.env).length) profile.env = a.env;
+  if (a.openapi) profile.api = { openapi: a.openapi };
+  return { proposal: { profile, journeys, notes }, costUsd };
+}
+
+export interface Proof {
+  profile: Profile;
+  setup: Check[];
+  checks: Check[];
+  app?: AppState;
+  journeys?: JourneySetResult;
+  /** The proposal after proof: failing commands marked optional, failing journeys left out. */
+  proved: { profile: Record<string, unknown>; journeys: Journey[] };
+  notes: string[];
+}
+
+/**
+ * Runs a proposed profile, and its journeys, on a clean copy of the repository at its current commit. This executes the
+ * repository's own commands on this machine, so it happens only when a person asks for it.
+ */
+export async function proveProposal(rawProfile: Record<string, unknown>, journeys: Journey[], cleanDir: string, artifacts: string, signal?: AbortSignal): Promise<Proof> {
+  const profile = parseProfile(rawProfile, 'the proposed profile');
+  const bench = new HostBench(cleanDir, profile.env);
+  const ctx = { artifacts, rel: 'proof', signal };
+  const notes: string[] = [];
+  const proved: Record<string, unknown> = structuredClone(rawProfile);
+  let app: AppState | undefined;
+  let set: JourneySetResult | undefined;
+  let keptJourneys: Journey[] = [];
+  let checks: Check[] = [];
+  const setup = await runSetup(bench, profile, ctx);
+  try {
+    if (setup.some((c) => c.status !== 'passed')) {
+      notes.push('Setup does not pass on the base commit, so nothing after it could be tried. Fix the setup commands first.');
+      return { profile, setup, checks, proved: { profile: proved, journeys: [] }, notes };
+    }
+    checks = await runVerification(bench, profile, ctx);
+    const raw = (rawProfile.verification as unknown[] | undefined) ?? [];
+    proved.verification = raw.map((v, i) => {
+      if (checks[i]?.status === 'passed') return v;
+      const run = typeof v === 'string' ? v : (v as { run: string }).run;
+      notes.push(`\`${run}\` does not pass on the base commit (${checks[i]?.status.replace(/_/g, ' ')}). It is kept as an optional check; make it pass, then make it mandatory.`);
+      return { ...(typeof v === 'string' ? {} : (v as object)), run, mandatory: false };
+    });
+    if (profile.start) {
+      app = await startApp(bench, profile, artifacts, 'proof', signal);
+      if (!app.ready) {
+        notes.push(`The application did not become ready on the base commit (${app.detail}). The start command and the journeys are left out.`);
+        delete proved.start;
+        delete proved.readiness;
+      } else if (journeys.length > 0) {
+        const cases = join(artifacts, 'proof', 'journeys-tried');
+        mkdirSync(cases, { recursive: true });
+        journeys.forEach((j, i) => writeFileSync(join(cases, journeyFileName(j, i)), `${JSON.stringify(j, null, 2)}\n`));
+        set = await runJourneySet(bench, profile, app, cases, { artifacts, capturesRel: 'proof/blackbox', signal });
+        if (set.status === 'could_not_run') notes.push(`The journeys could not run (${set.detail}), so none is proposed.`);
+        else {
+          keptJourneys = journeys.filter((_j, i) => set!.results.find((r) => r.file === journeyFileName(journeys[i]!, i))?.passed);
+          for (const r of set.results.filter((x) => !x.passed)) notes.push(`Journey "${r.name}" does not pass on the base commit (${r.failures.slice(0, 2).join('; ')}), so it is left out. A standing journey must pass on today's code.`);
+        }
+      }
+    } else if (journeys.length > 0) notes.push('Journeys were proposed without a start command, so they could not be tried and are left out.');
+  } finally {
+    await bench.stop();
+  }
+  return { profile, setup, checks, app, journeys: set, proved: { profile: proved, journeys: keptJourneys }, notes };
+}
+
+export const journeyFileName = (j: Journey, i: number): string => `${String(i + 1).padStart(3, '0')}-${slug(j.name, 40)}.json`;
+
+/** What was tried on the base commit and what came of it, for the person who decides. */
+export function renderProof(p: Proof): string {
+  const row = (c: Check): string => `| \`${c.command.replace(/\|/g, '\\|').slice(0, 110)}\` | ${c.status.replace(/_/g, ' ')} | ${c.exitCode ?? ''} | ${(c.durationMs / 1000).toFixed(1)} s |`;
+  return [
+    '## Proof on the base commit',
+    '',
+    'The factory ran these itself on a clean copy of the repository. Only what passed here is proposed as mandatory.',
+    '',
+    '| Command | Result | Exit | Time |',
+    '|---|---|---|---|',
+    ...[...p.setup, ...p.checks].map(row),
+    '',
+    ...(p.app ? [`Application start: ${p.app.ready ? 'ready' : 'NOT ready'} (${p.app.detail}).`, ''] : []),
+    ...(p.journeys ? [`Journeys: ${p.journeys.detail}`, ...p.journeys.results.map((r) => `- ${r.passed ? 'passed' : 'FAILED'}${r.browser ? ' (browser)' : ' (HTTP)'}: ${r.name}`), ''] : []),
+    ...(p.notes.length ? ['### What a person has to look at', '', ...p.notes.map((n) => `- ${n}`), ''] : []),
+  ].join('\n');
+}
+
+/** Writes a proposal as files a person can review and copy into `profiles/` and `journeys/<key>/`. */
+export function writeProposal(outDir: string, repository: string, profile: Record<string, unknown>, journeys: Journey[], notes: string[], proof?: Proof): string[] {
+  mkdirSync(join(outDir, 'journeys'), { recursive: true });
+  const files = ['PROPOSAL.md', 'profile.yaml'];
+  writeFileSync(join(outDir, 'profile.yaml'), `# PROPOSED verification profile for ${repository}. Review before use.\n${stringify(profile)}`);
+  journeys.forEach((j, i) => {
+    writeFileSync(join(outDir, 'journeys', journeyFileName(j, i)), `${JSON.stringify(j, null, 2)}\n`);
+    files.push(join('journeys', journeyFileName(j, i)));
+  });
+  writeFileSync(
+    join(outDir, 'PROPOSAL.md'),
+    [
+      `# Proposed verification for ${repository}`,
+      '',
+      'This is a proposal. Nothing was registered and no access was granted. To use it: review every command, copy `profile.yaml` to `profiles/<name>.yaml` and the journeys to `journeys/<registry key>/`, add the repository to `repositories.yaml`, and commit that as a reviewed change.',
+      '',
+      '## Notes',
+      '',
+      ...notes.map((n) => `- ${n}`),
+      '',
+      ...(proof ? [renderProof(proof)] : ['Nothing was run. Use `--prove` to have the factory try every command on the base commit.', '']),
+    ].join('\n'),
+  );
+  return files;
 }

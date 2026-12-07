@@ -18,6 +18,14 @@ reasons are in `../../README.md`.
 The factory does not deliver these files as they are. A skill's frontmatter can carry fields Claude Code acts on (`allowed-tools`,
 hooks, a model override), so the agent gets a rewritten copy with only the name and the description. The body is unchanged.
 
+## Added in Ticket Factory Lite
+
+`create-verification-skill` (with `references/feature-map-example/`) was copied byte for byte from the mirror at commit
+`f9979ee91521` (2026-12-07), same licence. It is offered to the onboarding agent only. The factory uses its method (how to
+find out how an application is launched, driven and observed, and to prove the result before handing it over) and
+redirects its output: the agent returns a proposed profile and journeys for the factory repository, and writes no skill
+and no script into the target repository. `agents/openai.yaml` was not copied.
+
 ## Licence text
 
 MIT License

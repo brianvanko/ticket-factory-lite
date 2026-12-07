@@ -177,3 +177,17 @@ Actual test results are recorded in `README.md` under "What was tested".
   refused when the container runs with `no-new-privileges`. Files are streamed in as a tar archive and unpacked by the
   container's own user.
 - **The reviewer's read-only tools are enforced twice**: by the tool list, and in docker mode by a read-only mount.
+
+## 11. Added after the first real runs
+
+- **Planning and acceptance authoring.** The first real ticket showed the weak spot: with no hidden cases, the only tests
+  were the coder's own. Two agent runs now come before the coder: a read-only planner, and an acceptance author that
+  writes tests from the task alone in its own copy. The rule that holds it together: the agent that writes the code
+  never sets the bar. The factory keeps only author files that fail on the base commit, runs them as hidden cases, and
+  publishes them when the run is over. The reference has a similar pair (investigator, sealed drafter) but keeps drafts
+  in quarantine until a person approves them; here it is automatic by request, and the PR says who wrote the bar.
+- **Agent-assisted onboarding with proof.** `onboard --agent` uses the method of pstack's `create-verification-skill`,
+  with its output redirected into this repository (a profile and journeys), and `--prove` runs every proposed command and
+  journey on a clean copy of the base commit.
+- **Pull request body.** Result first, a Mermaid diagram drawn by the reviewer (cleaned to an inert subset), screenshots
+  for UI changes on a separate evidence branch, long text folded.

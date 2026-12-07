@@ -10,7 +10,8 @@ afterEach(cleanupTemps);
 
 const TASK: Task = { id: 'APP-7', source: 'jira', title: 'Make the app fixed', description: 'app.txt must say fixed.', acceptanceCriteria: ['app.txt says fixed'], comments: [], fields: {}, projectKey: 'APP', url: 'https://acme.atlassian.net/browse/APP-7' };
 const fix = (cwd: string): void => writeFileSync(join(cwd, 'app.txt'), 'fixed\n');
-const runDirs = (): string[] => readdirSync(tmpdir()).filter((d) => d.startsWith('tfl-run-'));
+/** This run's own temporary folder, if it still exists. Other test files run engines at the same time, so only the run id counts. */
+const runDirs = (runId: string): string[] => readdirSync(tmpdir()).filter((d) => d.startsWith(`tfl-run-${runId}-`));
 
 function setup(o: { branches?: string[]; profile?: string; registryExtra?: string; repoExtra?: string; agent: FakeAgent; host?: FakeHost | null }): { remote: ReturnType<typeof makeRemote>; host: FakeHost; deps: Deps; artifacts: string; go: (opts?: Partial<RunOptions>) => ReturnType<typeof runFactory> } {
   const remote = makeRemote(o.branches ?? ['main', 'develop']);
@@ -25,7 +26,6 @@ describe('the engine: one task, one run, one verified draft PR', () => {
   it('implements, verifies, reviews, pushes a unique feature branch and opens a draft PR on the selected base', async () => {
     const agent = new FakeAgent(fix);
     const { remote, host, go, artifacts } = setup({ agent });
-    const before = runDirs();
     const { report, exitCode } = await go();
 
     expect(report.status).toBe('succeeded');
@@ -51,7 +51,7 @@ describe('the engine: one task, one run, one verified draft PR', () => {
     // Artifacts were written, the workspace is gone.
     for (const f of ['report.md', 'report.json', 'change.diff', 'pr-body.md', 'round-0/logs/verify-1.log']) expect(existsSync(join(artifacts, f)), f).toBe(true);
     expect(readFileSync(join(artifacts, 'change.diff'), 'utf8')).toContain('+fixed');
-    expect(runDirs()).toEqual(before);
+    expect(runDirs(report.runId)).toEqual([]);
   });
 
   it('the agent works without push credentials and is told nothing about where the code host is', async () => {
@@ -210,12 +210,11 @@ describe('the engine: one task, one run, one verified draft PR', () => {
       return { ok: false, aborted: true, subtype: 'none', error: 'cancelled' };
     });
     const { go, host } = setup({ agent });
-    const before = runDirs();
     const { report, exitCode } = await go({ timeoutMinutes: 0.01 });
     expect(report.status).toBe('timeout');
     expect(exitCode).toBe(1);
     expect(host.opened).toHaveLength(0);
-    expect(runDirs()).toEqual(before);
+    expect(runDirs(report.runId)).toEqual([]);
   });
 
   it('a verification command that outlives the run is stopped and the run reports a timeout', async () => {
@@ -282,7 +281,6 @@ describe('the engine: one task, one run, one verified draft PR', () => {
   it('dry run: resolves the task, repository and base, and changes nothing anywhere', async () => {
     const agent = new FakeAgent(fix);
     const { go, host, remote } = setup({ agent, host: null });
-    const before = runDirs();
     const { report } = await go({ dryRun: true });
     expect(report.status).toBe('dry_run');
     expect(report.base?.branch).toBe('main');
@@ -290,7 +288,7 @@ describe('the engine: one task, one run, one verified draft PR', () => {
     expect(agent.coderRuns).toHaveLength(0);
     expect(host.opened).toHaveLength(0);
     expect(remote.branches().sort()).toEqual(['develop', 'main']);
-    expect(runDirs()).toEqual(before);
+    expect(runDirs(report.runId)).toEqual([]);
   });
 
   it('does not open a second PR for a ticket that already has an open factory PR, unless asked', async () => {

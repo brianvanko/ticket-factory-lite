@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // A scripted stand-in for the Claude Code CLI, for the demo and the tests. It speaks the same stream-json protocol and makes
 // no model call. Coder runs copy `<scenario>/round-<n>/` over the working directory; reviewer runs (those given a JSON
-// schema) answer from `<scenario>/review-<n>.json`, or approve citing the first passing check.
+// schema) answer from `<scenario>/review-<n>.json`, or approve citing the first passing check. The planner answers from
+// `<scenario>/plan.json`, and the acceptance author copies `<scenario>/author/` into its own copy of the repository.
 //
 //   fake-claude.mjs --scenario <dir> [the flags the factory passes to claude]
 import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -19,7 +20,17 @@ emit({ type: 'system', subtype: 'init', model: flag('--model'), cwd: process.cwd
 const counter = join(scenario ?? '.', '.calls.json');
 const calls = existsSync(counter) ? JSON.parse(readFileSync(counter, 'utf8')) : { review: 0 };
 
-if (flag('--json-schema')) {
+if (prompt.startsWith('# Role: planner')) {
+  // The planning step: a scripted plan, or a small default one.
+  const scripted = scenario && existsSync(join(scenario, 'plan.json')) ? JSON.parse(readFileSync(join(scenario, 'plan.json'), 'utf8')) : null;
+  const plan = scripted ?? { summary: 'Scripted plan: make the change the task describes and cover it with tests.', files: [], steps: ['Find the code the task names', 'Write a failing test', 'Make the change', 'Run the checks'], doneMeans: [...prompt.matchAll(/^\d+\. (.+)$/gm)].slice(0, 8).map((m) => m[1]), risks: [] };
+  result({ result: JSON.stringify(plan), structured_output: plan });
+} else if (prompt.includes('# Role: acceptance author')) {
+  // The acceptance author: copies `<scenario>/author/` into its own copy of the repository.
+  const from = scenario ? join(scenario, 'author') : '';
+  if (from && existsSync(from)) cpSync(from, process.cwd(), { recursive: true });
+  result({ result: from && existsSync(from) ? 'Scripted acceptance checks written.' : 'Nothing scripted for the acceptance author.' });
+} else if (flag('--json-schema')) {
   const n = calls.review++;
   writeFileSync(counter, JSON.stringify(calls));
   const scripted = scenario && existsSync(join(scenario, `review-${n}.json`)) ? JSON.parse(readFileSync(join(scenario, `review-${n}.json`), 'utf8')) : null;
@@ -30,6 +41,7 @@ if (flag('--json-schema')) {
     reliedOn: passed.slice(-1),
     findings: [],
     criteria: [...prompt.matchAll(/^\d+\. (.+)$/gm)].slice(0, 8).map((m) => ({ criterion: m[1], verdict: 'met', evidence: passed.slice(-1)[0] ?? '' })),
+    diagram: 'flowchart LR\n  page[Checkout page] --> route[POST /checkout]\n  route --> validate[validateCheckout]:::changed\n  validate -->|ok| total[total]\n  validate -->|refused| errors[400 with errors]\n  tests[validation tests]:::added --> validate',
   };
   emit({ type: 'assistant', message: { id: 'msg_review', content: [{ type: 'text', text: 'Reviewing the diff.' }], usage: { input_tokens: 10, output_tokens: 10 } } });
   result({ result: JSON.stringify(review), structured_output: review });

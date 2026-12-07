@@ -1,0 +1,5 @@
+{ "checks": [
+  { "file": "test/checkout.acceptance.test.js", "title": "an empty cart is refused with the error 'the cart is empty'" },
+  { "file": "test/checkout.acceptance.test.js", "title": "a negative quantity is refused with the error 'quantity must be a positive whole number'" },
+  { "file": "test/checkout.acceptance.test.js", "title": "a valid cart is still accepted" }
+] }

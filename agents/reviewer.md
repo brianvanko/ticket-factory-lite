@@ -38,9 +38,17 @@ Answer with one JSON object and nothing else:
   "summary": "two or three plain sentences",
   "reliedOn": ["ids of checks from the evidence table that your verdict rests on"],
   "findings": [{ "severity": "blocker | major | minor | info", "category": "missing_requirement | incorrect_behavior | regression | security | edge_case | unnecessary_change | weak_test | other", "file": "path", "summary": "one plain sentence first", "fix": "optional instruction" }],
-  "criteria": [{ "criterion": "the criterion", "verdict": "met | not_met | cannot_tell", "evidence": "the file, test or check id you looked at" }]
+  "criteria": [{ "criterion": "the criterion", "verdict": "met | not_met | cannot_tell", "evidence": "the file, test or check id you looked at" }],
+  "diagram": "flowchart LR\n  caller[Report CLI] --> mask[mask]:::changed\n  mask --> out[Printed error text]"
 }
 ```
+
+`diagram` is for the person who opens the pull request: a small Mermaid flowchart of how the changed code fits into what
+is around it, so they can see the shape of the work before reading the diff. Draw the parts the change touches and their
+direct neighbours (who calls it, what it calls, what data moves), 4 to 12 nodes. Start with `flowchart LR` or
+`flowchart TD`. Put `:::changed` on a node whose code was modified and `:::added` on one that is new. Name nodes by what
+they are (a function, a route, a table, a page), not by file path alone. Plain text labels only: no HTML, no links, no
+`click`, no styling lines, no quotes inside labels. If you cannot draw an honest one, leave `diagram` out.
 
 An approval must cite at least one check id, and every id you cite must be a check that passed. A review that cites evidence
 that does not exist is discarded.

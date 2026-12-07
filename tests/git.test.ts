@@ -197,6 +197,47 @@ describe('real branching behaviour on disposable repositories', () => {
     expect(patch).toContain('new.txt');
     expect(patch).toContain('.gitattributes');
     expect(patch).not.toContain('SKILL.md');
-    expect((await changedPaths(baseGit, ws, baseSha, ['.claude/skills/tdd'])).sort()).toEqual(['.gitattributes', 'app.txt', 'new.txt']);
+    expect(await changedPaths(baseGit, ws, baseSha)).toEqual(['.claude', '.gitattributes', 'app.txt', 'new.txt']);
+  });
+
+  it('an excluded path that the repository itself ignores does not break the capture', async () => {
+    // Found on a real repository whose .gitignore lists .claude: git refuses a pathspec that names an ignored path.
+    const remote = makeRemote(['main'], { 'app.txt': 'broken\n', '.gitignore': '.claude\nbuild/\n' });
+    const run = tempDir();
+    const baseGit = join(run, 'base.git');
+    const baseSha = await fetchBase(remote.url, 'main', baseGit);
+    const ws = join(run, 'ws');
+    await cloneAt(baseGit, baseSha, ws, 'factory/x-aaaaa');
+    mkdirSync(join(ws, '.claude', 'skills', 'tdd'), { recursive: true });
+    writeFileSync(join(ws, '.claude', 'skills', 'tdd', 'SKILL.md'), 'x');
+    mkdirSync(join(ws, '.venv'));
+    writeFileSync(join(ws, '.venv', 'pyvenv.cfg'), 'x');
+    writeFileSync(join(ws, 'app.txt'), 'fixed\n');
+    const patch = await capturePatch(baseGit, ws, baseSha, ['.claude/skills/tdd', '.venv', 'not-there']);
+    expect(patch).toContain('+fixed');
+    expect(patch).not.toMatch(/SKILL\.md|pyvenv/);
+  });
+
+  it('what setup wrote is listed by folder, and leaving it out keeps a large folder out of the change', async () => {
+    const remote = makeRemote(['main']);
+    const run = tempDir();
+    const baseGit = join(run, 'base.git');
+    const baseSha = await fetchBase(remote.url, 'main', baseGit);
+    const ws = join(run, 'ws');
+    await cloneAt(baseGit, baseSha, ws, 'factory/x-aaaaa');
+    // A virtual environment the repository does not ignore, and a lock file it does not commit.
+    for (let i = 0; i < 300; i++) {
+      mkdirSync(join(ws, '.venv', 'lib', `pkg${i % 20}`), { recursive: true });
+      writeFileSync(join(ws, '.venv', 'lib', `pkg${i % 20}`, `m${i}.py`), 'x\n');
+    }
+    writeFileSync(join(ws, 'package-lock.json'), '{}\n');
+    writeFileSync(join(ws, 'README.md'), '# rewritten by a setup script\n');
+    const setupWrote = await changedPaths(baseGit, ws, baseSha);
+    expect(setupWrote).toEqual(['.venv', 'README.md', 'package-lock.json']);
+    writeFileSync(join(ws, 'app.txt'), 'fixed\n');
+    writeFileSync(join(ws, '.venv', 'lib', 'pkg0', 'added-later.py'), 'x\n');
+    const patch = await capturePatch(baseGit, ws, baseSha, setupWrote);
+    expect(patch).toContain('+fixed');
+    expect(patch).not.toMatch(/\.venv|package-lock|rewritten by a setup script/);
   });
 });

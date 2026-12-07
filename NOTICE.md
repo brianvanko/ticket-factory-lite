@@ -42,6 +42,7 @@ Adapted (the logic was carried into a smaller file):
 ## Vendored skills
 
 `skills/vendor/pstack/*` are copied byte for byte from pstack (MIT, Copyright (c) 2026 Lauren Tan).
+`create-verification-skill` among them was added in this project, at pstack commit `f9979ee91521`, for the onboarding agent.
 `skills/vendor/mattpocock/*` are copied byte for byte from Matt Pocock's skills (MIT, Copyright (c) 2026 Matt Pocock).
 Each folder's `SOURCE.md` has the source, the pinned commit and the licence text. The agent receives a sanitised copy
 (`src/skills.ts`), never the file as it is here.

@@ -98,6 +98,13 @@ const RegistrySchema = z.object({
     mode: z.enum(['host', 'docker']).default('host'),
     model: z.string().default('sonnet'),
     reviewModel: z.string().optional(),
+    /** A read-only planning run before the coder starts. Its plan guides the coder and is shown in the pull request. */
+    plan: z.boolean().default(true),
+    /**
+     * A separate agent writes acceptance tests from the task alone, before the coder starts. The factory keeps the ones that
+     * fail on the base commit, never shows them to the coder, and runs them on every candidate.
+     */
+    acceptanceAuthor: z.boolean().default(true),
     maxTurns: z.number().int().positive().default(80),
     timeoutMinutes: z.number().positive().default(30),
     /** Skills from `skills/` offered to the coder, by folder name. The reviewer never gets any. */
@@ -163,6 +170,13 @@ export function loadProfile(config: FactoryConfig, repo: RepoEntry): Profile {
   if (!existsSync(file)) throw new ConfigError(`${repo.key}: profile "${repo.profile}" not found at ${file}`);
   const parsed = ProfileSchema.safeParse(deepMerge(parse(readFileSync(file, 'utf8')) ?? {}, repo.overrides));
   if (!parsed.success) throw new ConfigError(`profile ${repo.profile} for ${repo.key}: ${describe(parsed.error)}`);
+  return parsed.data;
+}
+
+/** A profile from plain data, for a proposal that is not yet a file. Throws ConfigError with a readable reason. */
+export function parseProfile(raw: unknown, what = 'profile'): Profile {
+  const parsed = ProfileSchema.safeParse(raw);
+  if (!parsed.success) throw new ConfigError(`${what}: ${describe(parsed.error)}`);
   return parsed.data;
 }
 
