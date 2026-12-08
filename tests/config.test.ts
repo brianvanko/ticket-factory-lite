@@ -104,6 +104,9 @@ describe('profiles', () => {
     expect(() => new HostBench('/tmp', { NEXTAUTH_SECRET: 'k3J9xQ2mZ8vB1nR5tY7uW0pL4sD6fG' })).toThrow(RealCredentialError);
     expect(() => new HostBench('/tmp', { STRIPE_SECRET_KEY: 'sk_live_abcdefghijklmnop1234' })).toThrow(RealCredentialError);
     expect(() => new HostBench('/tmp', { DATABASE_URL: 'postgresql://app:hunter2secret@db.internal.example-corp.com:5432/app' })).toThrow(RealCredentialError);
+    // The words people use for throwaway credentials are stand-ins too (seen from a real onboarding run).
+    expect(() => new HostBench('/tmp', { MYSQL_ROOT_PASSWORD: 'root_password', MYSQL_ALLOW_EMPTY_PASSWORD: 'yes', POSTGRES_PASSWORD: 'postgres', DB_PASSWORD: 'password123' })).not.toThrow();
+    expect(() => new HostBench('/tmp', { DB_PASSWORD: 'Tr0ub4dor&3xyz' })).toThrow(RealCredentialError);
     // A real-shaped key is refused whatever the words around it say.
     expect(() => new HostBench('/tmp', { API_KEY: 'test ghp_abcdefghijklmnopqrstuvwxyz0123456789' })).toThrow(RealCredentialError);
   });

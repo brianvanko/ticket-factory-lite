@@ -119,6 +119,12 @@ function sealedLine(s: SealedResult | undefined, isolated?: boolean): string {
 
 const lastRound = (r: RunReport): RoundRecord | undefined => r.rounds[r.rounds.length - 1];
 
+/**
+ * Where the artifacts are, for text that leaves this machine. A link is shown as it is. A local folder is shown by its
+ * name only: the full path names the user's home folder, and a pull request or a ticket may be public.
+ */
+export const artifactsForOthers = (r: RunReport): string => (r.artifacts.startsWith('/') ? `kept on the machine that ran the factory, in the folder \`${r.artifacts.split('/').filter(Boolean).pop()}\`` : r.artifacts);
+
 const fold = (summary: string, body: string[]): string[] => ['<details>', `<summary>${summary}</summary>`, '', ...body, '', '</details>', ''];
 
 /** The agent's own summary, made to sit inside a section: its headings become bold lines, and it is cut at a paragraph. */
@@ -252,7 +258,7 @@ export function renderPrBody(r: RunReport): string {
       `- Verified commit: \`${round.candidateSha}\` on \`${r.branch}\``,
       `- Agent: ${r.modes.agent} mode; verification: ${r.modes.verification} mode; model access: ${r.modes.modelAccess}`,
       `- Hidden acceptance: ${sealedLine(round.acceptance, round.acceptanceIsolated)}`,
-      `- Artifacts (logs, evidence, full report): ${r.artifacts}`,
+      `- Artifacts (logs, evidence, full report): ${artifactsForOthers(r)}`,
       `- Run id: \`${r.runId}\``,
     ]),
     `<!-- ticket-factory-lite task=${r.task.id} run=${r.runId} base=${r.base?.branch}@${r.base?.sha} -->`,
@@ -332,7 +338,7 @@ export function renderTicketComment(r: RunReport): string {
     const all = [...round.setup, ...round.checks];
     if (all.length) lines.push(`Commands: ${all.filter((c) => c.status === 'passed').length} of ${all.length} passed.`);
   }
-  lines.push(`Repair attempts: ${r.repairAttempts} of ${r.repairLimit}.`, `Artifacts: ${r.artifacts}`);
+  lines.push(`Repair attempts: ${r.repairAttempts} of ${r.repairLimit}.`, `Artifacts: ${artifactsForOthers(r)}`);
   return lines.join('\n');
 }
 

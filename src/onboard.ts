@@ -158,6 +158,7 @@ const AgentProposalSchema = z.object({
   start: z.string().optional(),
   readinessUrl: z.string().url().optional(),
   env: z.record(z.string()).default({}),
+  services: z.record(z.object({ image: z.string(), port: z.number().int(), env: z.record(z.string()).default({}), readyCommand: z.string().optional() })).default({}),
   openapi: z.string().optional(),
   journeys: z.array(z.unknown()).max(12).default([]),
   notes: z.array(z.string()).max(30).default([]),
@@ -173,6 +174,7 @@ const ONBOARD_JSON_SCHEMA = {
     start: { type: 'string' },
     readinessUrl: { type: 'string' },
     env: { type: 'object', additionalProperties: { type: 'string' } },
+    services: { type: 'object', additionalProperties: { type: 'object', required: ['image', 'port'], properties: { image: { type: 'string' }, port: { type: 'integer' }, env: { type: 'object', additionalProperties: { type: 'string' } }, readyCommand: { type: 'string' } } } },
     openapi: { type: 'string' },
     journeys: { type: 'array', items: { type: 'object' } },
     notes: { type: 'array', items: { type: 'string' } },
@@ -219,6 +221,27 @@ export async function agentProposal(agent: AgentRunner, root: string, dir: strin
     }
   }
   if (Object.keys(env).length) profile.env = env;
+  // Services are screened the same way. One the factory would refuse is left out with a note; the proof then shows what
+  // no longer works without it.
+  const services: Record<string, unknown> = {};
+  for (const [name, sv] of Object.entries(a.services)) {
+    if (!/^[a-z][a-z0-9-]*$/.test(name) || !/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/.test(sv.image)) {
+      notes.push(`The agent proposed a service "${name}" (${sv.image.slice(0, 80)}) whose name or image the factory does not accept, so it was left out.`);
+      continue;
+    }
+    // A refused value costs that variable, not the service, and the note says which one.
+    const kept: Record<string, string> = {};
+    for (const [k, v] of Object.entries(sv.env)) {
+      try {
+        planeEnv({ [k]: v }, {});
+        kept[k] = v;
+      } catch {
+        notes.push(`Service "${name}": the value proposed for ${k} could be a real credential, so that variable was left out. Give it a plain stand-in (for example \`test-password\`), or the service may not start.`);
+      }
+    }
+    services[name] = { image: sv.image, port: sv.port, env: kept, ...(sv.readyCommand ? { ready: { command: sv.readyCommand } } : {}) };
+  }
+  if (Object.keys(services).length) profile.services = services;
   // An OpenAPI document is a file in the repository. Anything else (a URL, a remark) is not used.
   if (a.openapi) {
     const rel = a.openapi.trim();
@@ -245,7 +268,7 @@ export interface Proof {
  */
 export async function proveProposal(rawProfile: Record<string, unknown>, journeys: Journey[], cleanDir: string, artifacts: string, signal?: AbortSignal): Promise<Proof> {
   const profile = parseProfile(rawProfile, 'the proposed profile');
-  const bench = new HostBench(cleanDir, profile.env);
+  const bench = new HostBench(cleanDir, profile.env, profile.services);
   const ctx = { artifacts, rel: 'proof', signal };
   const notes: string[] = [];
   const proved: Record<string, unknown> = structuredClone(rawProfile);

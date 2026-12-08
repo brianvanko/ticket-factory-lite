@@ -19,6 +19,7 @@ import { findSecrets } from '../util/secret-screen.js';
 import { detectRunner } from './acceptance.js';
 import { HostBench, type Bench } from './bench.js';
 import { runSetup } from './runner.js';
+import type { ServiceSet } from './services.js';
 
 export const AUTHOR_MARK = '# Role: acceptance author';
 const MANIFEST = '.factory-acceptance.json';
@@ -55,6 +56,9 @@ export interface AuthorInput {
   artifacts: string;
   testPaths: string[];
   protectedPaths: string[];
+  /** Synthetic profile values and service addresses for the agent's own commands, and the services already running for it. */
+  agentEnv?: Record<string, string>;
+  agentServices?: ServiceSet | null;
   /** Install dependencies in the author's copy first (host agent mode). In a container the agent installs them itself. */
   setupFirst: boolean;
   makeBench: (dir: string) => Bench;
@@ -85,7 +89,7 @@ export async function authorAcceptance(o: AuthorInput): Promise<AuthorRun> {
   const dir = join(o.runDir, 'author');
   await cloneAt(o.baseGit, o.baseSha, dir);
   if (o.setupFirst && o.profile.setup.length > 0) {
-    const setup = await runSetup(new HostBench(dir, o.profile.env), o.profile, { artifacts: o.artifacts, rel: 'author', signal: o.signal });
+    const setup = await runSetup(new HostBench(dir, o.profile.env, o.agentServices ?? undefined), o.profile, { artifacts: o.artifacts, rel: 'author', signal: o.signal });
     if (setup.some((c) => c.status !== 'passed')) return { checks: [], costUsd: 0, note: 'setup failed in the acceptance author\'s copy of the repository' };
   }
   const before = await changedPaths(o.baseGit, dir, o.baseSha);
@@ -101,7 +105,7 @@ export async function authorAcceptance(o: AuthorInput): Promise<AuthorRun> {
     `Run named test files with: \`${o.profile.testFiles} <file> [<file> ...]\``,
     `New test files must sit under one of: ${o.testPaths.map((p) => `\`${p}\``).join(', ')}`,
   ].join('\n');
-  const res = await o.agent.run({ prompt, cwd: dir, model: o.model, maxTurns: o.maxTurns, timeoutMs: o.timeoutMs, maxBudgetUsd: o.maxBudgetUsd, allowedTools: CODER_TOOLS, disallowedTools: CODER_DENIED, permissionMode: 'acceptEdits', logFile: join(o.artifacts, 'author', 'logs', 'agent.jsonl'), signal: o.signal });
+  const res = await o.agent.run({ prompt, cwd: dir, model: o.model, maxTurns: o.maxTurns, timeoutMs: o.timeoutMs, maxBudgetUsd: o.maxBudgetUsd, allowedTools: CODER_TOOLS, disallowedTools: CODER_DENIED, permissionMode: 'acceptEdits', env: o.agentEnv, logFile: join(o.artifacts, 'author', 'logs', 'agent.jsonl'), signal: o.signal });
   const costUsd = res.costUsd ?? 0;
   if (res.aborted || res.timedOut) return { checks: [], costUsd, note: 'the acceptance author ran out of time' };
   if (!res.ok && res.subtype !== 'error_max_turns') return { checks: [], costUsd, note: `the acceptance author run failed: ${scrub(res.error ?? res.subtype).slice(0, 200)}` };

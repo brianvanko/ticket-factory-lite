@@ -18,6 +18,7 @@ import { scrub } from './util/scrub.js';
 import { acceptanceDirs, mergeSealed, runOverlayGroups, sealedFeedback, stageHiddenJourneys, type OverlayGroup, type OverlayOutcome } from './verification/acceptance.js';
 import { authorAcceptance, publishGenerated, type GeneratedCheck } from './verification/author.js';
 import { DockerBench, HostBench, type Bench } from './verification/bench.js';
+import { interpolate, ServiceSet, serviceVarNames } from './verification/services.js';
 import { judgeBlackbox, runJourneySet, startApp, type AppState, type JourneySetResult } from './verification/browser.js';
 import { reviewFeedback, runReview } from './verification/reviewer.js';
 import { mandatoryFailures, runSetup, runVerification, type Check } from './verification/runner.js';
@@ -85,7 +86,7 @@ function screenshotsOf(round: RoundRecord, artifacts: string): { file: string; n
 const text = (err: unknown): string => scrub(err instanceof Error ? err.message : String(err));
 const MAX_FEEDBACK = 14_000;
 
-function coderPrompt(root: string, task: Task, profile: Profile, skills: string[], round: number, feedback: string, plan: Plan | null): string {
+function coderPrompt(root: string, task: Task, profile: Profile, skills: string[], round: number, feedback: string, plan: Plan | null, servicesUp: boolean): string {
   const read = (f: string): string => readFileSync(join(root, 'agents', f), 'utf8');
   const commands = [...profile.setup, ...profileCommands(profile).map((c) => c.run)];
   return [
@@ -109,8 +110,23 @@ function coderPrompt(root: string, task: Task, profile: Profile, skills: string[
     ...(commands.length ? commands.map((c) => `- \`${c}\``) : ['- (the profile lists no commands)']),
     profile.start ? `It then starts the application with \`${profile.start}\` and drives it from outside.` : '',
     'It also runs acceptance checks you cannot see, and a separate reviewer reads the diff.',
+    ...servicesNote(profile, servicesUp),
     ...(round > 0 ? ['', `## Repair attempt ${round}: your previous change was not accepted`, 'Your previous work is still in the working tree. Fix what is listed below. Do not start over, and do not weaken a test or a check to get past it.', '', feedback] : []),
   ].filter((l) => l !== '').join('\n');
+}
+
+/** What the agent is told about the services of the profile: that they exist, and how its commands find them. */
+export function servicesNote(profile: Profile, running: boolean): string[] {
+  const names = Object.keys(profile.services);
+  if (names.length === 0) return [];
+  return [
+    '',
+    '## Services',
+    running
+      ? 'These test services are running for you, with invented data and stand-in credentials. They are thrown away after the run. Your environment already holds where each one is:'
+      : 'The factory verifies your change with these test services running. They are not reachable from where you work, so run what you can without them:',
+    ...names.map((n) => `- ${n} (${profile.services[n]!.image}): \`$${serviceVarNames(n).host}\` and \`$${serviceVarNames(n).port}\``),
+  ];
 }
 
 function checkFeedback(checks: Check[]): string[] {
@@ -174,6 +190,8 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
   let prBody: string | undefined;
   let reported = false;
   let generated: GeneratedCheck[] = [];
+  let agentServices: ServiceSet | null = null;
+  let agentEnvExtra: Record<string, string> = {};
   const benches: Bench[] = [];
 
   try {
@@ -228,16 +246,31 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
 
     const hostVerify = registry.verification.mode === 'host';
     const makeBench = (dir: string): Bench => {
-      const b = deps.makeBench ? deps.makeBench(dir, profile) : hostVerify ? new HostBench(dir, profile.env) : new DockerBench(profile.image ?? registry.verification.image, dir, profile.env, registry.verification.memory);
+      const b = deps.makeBench ? deps.makeBench(dir, profile) : hostVerify ? new HostBench(dir, profile.env, profile.services) : new DockerBench(profile.image ?? registry.verification.image, dir, profile.env, registry.verification.memory, profile.services);
       benches.push(b);
       return b;
     };
     if (registry.agent.mode === 'host') report.notes.push('The agent ran on the host without a sandbox (agent.mode: host). Use docker mode for unattended runs on proprietary code.');
 
     // 7: dependencies for the agent. A base commit that cannot be set up is not something a coding agent can repair.
+    // The agent needs what the repository's own commands need: the profile's synthetic values, and its services. On the
+    // host they are started once for the agent's use and kept until the run ends; verification starts its own, fresh.
+    const hasServices = Object.keys(profile.services).length > 0;
+    if (registry.agent.mode === 'host') {
+      if (hasServices) {
+        log(`starting services for the agent: ${Object.keys(profile.services).join(', ')}`);
+        agentServices = new ServiceSet(profile.services, 'host');
+        await agentServices.start(deadline.signal);
+      }
+      const found = agentServices?.env() ?? {};
+      agentEnvExtra = { ...profile.env, ...found, ...interpolate(profile.env, found) };
+    } else {
+      agentEnvExtra = { ...profile.env };
+      if (hasServices) report.notes.push('The profile names services, but an agent in a container cannot reach them yet. The agent worked without them; verification ran with them.');
+    }
     if (registry.agent.mode === 'host' && profile.setup.length > 0) {
       log('installing dependencies in the workspace');
-      const bench = new HostBench(workspace, profile.env);
+      const bench = new HostBench(workspace, profile.env, agentServices ?? undefined);
       const setup = await runSetup(bench, profile, { artifacts: artifactsDir, rel: 'base', signal: deadline.signal });
       const failed = setup.find((c) => c.status !== 'passed');
       if (failed) {
@@ -276,7 +309,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       log('writing acceptance checks from the task, before any code');
       const a = await authorAcceptance({
         agent: deps.agent, root, task, profile, baseGit, baseSha, runDir, artifacts: artifactsDir,
-        testPaths: rules.testPaths, protectedPaths: rules.protectedPaths, setupFirst: registry.agent.mode === 'host', makeBench,
+        testPaths: rules.testPaths, protectedPaths: rules.protectedPaths, setupFirst: registry.agent.mode === 'host', makeBench, agentEnv: agentEnvExtra, agentServices,
         model, maxTurns: registry.agent.maxTurns, timeoutMs: Math.min(registry.agent.timeoutMinutes * 60_000, remainingMs()), maxBudgetUsd: budgetLeft(), signal: deadline.signal,
       });
       report.costUsd += a.costUsd;
@@ -301,7 +334,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       report.repairAttempts = n;
       log(n === 0 ? 'round 0: implementing' : `round ${n}: repair attempt ${n} of ${repairLimit}`);
       const res = await deps.agent.run({
-        prompt: coderPrompt(root, task, profile, skills.installed, n, feedback, plan),
+        prompt: coderPrompt(root, task, profile, skills.installed, n, feedback, plan, agentServices !== null),
         cwd: workspace,
         model,
         maxTurns: registry.agent.maxTurns,
@@ -310,6 +343,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
         allowedTools: CODER_TOOLS,
         disallowedTools: CODER_DENIED,
         permissionMode: 'acceptEdits',
+        env: agentEnvExtra,
         logFile: join(artifactsDir, rel, 'logs', 'agent.jsonl'),
         signal: deadline.signal,
       });
@@ -560,6 +594,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
   } finally {
     clearTimeout(timer);
     for (const b of benches) await b.stop().catch(() => undefined);
+    await agentServices?.stop().catch(() => undefined);
     // 19: nothing is kept. An interrupted run starts again from the beginning.
     if (runDir && !opts.keepWorkspace) removeRunDir(runDir);
     else if (runDir) log(`workspace kept at ${runDir}`);

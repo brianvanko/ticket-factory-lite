@@ -175,6 +175,47 @@ policy:
 
 Profiles are read from the factory repository, never from the target repository, so the agent cannot edit them.
 
+### Services: databases, caches and the like
+
+An application that needs a database to be tested says so in its profile. The factory starts each service as a
+throwaway container, empty, for one verification run, and removes it afterwards. Nothing is shared between runs.
+
+```yaml
+services:
+  postgres:
+    image: postgres:16
+    port: 5432
+    env: { POSTGRES_USER: test, POSTGRES_PASSWORD: test-password, POSTGRES_DB: app_test }
+    ready: { command: "pg_isready -U test", timeoutSeconds: 60 }
+  redis:
+    image: redis:7
+    port: 6379
+env:
+  DATABASE_URL: postgresql://test:test-password@${POSTGRES_HOST}:${POSTGRES_PORT}/app_test
+  REDIS_URL: redis://${REDIS_HOST}:${REDIS_PORT}
+setup:
+  - npm ci
+  - npm run db:migrate          # the database starts empty every time
+```
+
+- Every service gives two variables, named after it in upper case: `POSTGRES_HOST` and `POSTGRES_PORT`. Commands see them
+  in their environment; an `env` value may hold them as `${POSTGRES_HOST}`. **Do not assume the usual port**: on the host
+  the factory publishes each service on a free port of `127.0.0.1`, so parallel runs and whatever already runs on your
+  machine never collide.
+- A service is ready when its port accepts a connection and, if you give one, `ready.command` exits 0 inside the
+  service's own container. Both are required: database images run a temporary server while they initialise, which
+  answers a ping but is not the real one.
+- Credentials are stand-ins by rule. A variable with a secret-looking name is accepted when its value plainly is one
+  (it contains `test`, `dummy`, `fake`, `synthetic`, or is a localhost URL); anything shaped like a real key is refused.
+- A service that does not come up makes the checks that need it "could not run", with the service's own last output.
+  That fails the run. It is never skipped.
+- In `docker` verification mode the services sit on a network with no route out, and stay reachable when the test
+  container is taken off the internet for hidden tests. In `host` mode the agent gets the same services for its own
+  test runs. `factory onboard --agent` proposes services itself when it finds a repository needs them.
+
+What this does not cover: a dependency with no public image, such as a sibling service from another repository or a
+paid outside API. Those still need a mock that the repository's own start command brings up.
+
 ### Onboarding a repository
 
 ```sh
@@ -427,8 +468,9 @@ with a spend limit; never put production credentials in a profile's `env` or in 
   reason the task does not justify) can block a correct change; the PR shows every check so this can be seen, and
   `--no-acceptance-author` reruns without them.
 - Planning and acceptance authoring add two agent runs and, in host mode, two more dependency installs per run.
-- Black-box verification starts one application with one command. An application that needs a database or other
-  services must bring them up in its `start` command with test data.
+- Black-box verification starts one application with one command. Databases and caches come from the profile's
+  `services`; a dependency with no public image (another team's service, a paid API) still needs a mock.
+- An agent running in a container (`agent.mode: docker`) cannot reach the profile's services yet. Verification can.
 - The budget uses the CLI's own cost estimate, which can overshoot by one response.
 - The onboarding command understands Node.js projects best; for others it says so and leaves the commands to you.
 - In Actions, the two images are built on each fresh runner (a few minutes). Publish them to your registry and set
@@ -448,7 +490,7 @@ src/claude.ts                 Claude Code wrapper (host)
 src/sandbox.ts                Claude Code in a container, with the per-run proxies
 src/github.ts                 GitHub App token, draft PR
 src/sources/                  manual.ts, jira.ts
-src/verification/             runner, bench, journeys, browser, api, acceptance, author, reviewer
+src/verification/             runner, bench, services, journeys, browser, api, acceptance, author, reviewer
 src/plan.ts                   the planning step
 src/diagram.ts                the diagram in the pull request
 src/report.ts                 report, PR body, ticket comment, redaction of artifacts

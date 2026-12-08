@@ -18,9 +18,11 @@ export interface SandboxOptions {
 }
 
 /** Docker arguments for one agent container. Pure, so the hardening can be tested without Docker. */
-export function agentContainerArgs(o: { name: string; image: string; memory: string; workspace: string; readOnly: boolean; user: string; modelNet: string; proxyUrl: string; proxyHost: string; egressUrl: string; runToken: string; claudeArgs: string[] }): string[] {
+export function agentContainerArgs(o: { name: string; image: string; memory: string; workspace: string; readOnly: boolean; user: string; modelNet: string; proxyUrl: string; proxyHost: string; egressUrl: string; runToken: string; claudeArgs: string[]; extraEnv?: Record<string, string> }): string[] {
   if (/[:,]/.test(o.workspace)) throw new Error(`refusing to mount a workspace path with a colon or comma: ${o.workspace}`);
   const env: Record<string, string> = {
+    // Synthetic profile values first, so none of them can replace what follows.
+    ...planeEnv(o.extraEnv ?? {}, {}),
     ANTHROPIC_BASE_URL: o.proxyUrl,
     // Not a credential for the API: only this run's proxy accepts it.
     ANTHROPIC_API_KEY: o.runToken,
@@ -112,6 +114,7 @@ export class DockerClaude implements AgentRunner {
       proxyHost: this.proxy,
       egressUrl: `http://${this.egress}:3128`,
       runToken: this.runToken,
+      extraEnv: req.env,
       // Extra directories do not exist in the container; skills are already inside the workspace.
       claudeArgs: buildClaudeArgs({ ...req, addDirs: [] }),
     });

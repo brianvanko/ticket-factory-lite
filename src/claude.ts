@@ -3,6 +3,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { run } from './util/exec.js';
+import { planeEnv } from './util/plane-env.js';
 import { scrub } from './util/scrub.js';
 
 export interface ClaudeRequest {
@@ -24,6 +25,8 @@ export interface ClaudeRequest {
   appendSystemPrompt?: string;
   /** Extra directories whose `.claude/skills` are loaded and whose files the agent may read. */
   addDirs?: string[];
+  /** Synthetic values from the profile, and where its services are, so the agent can run the repository's own commands. */
+  env?: Record<string, string>;
   /** In docker mode, mount the working directory read-only. The reviewer sets it. */
   readOnly?: boolean;
   logFile: string;
@@ -54,7 +57,12 @@ export interface AgentRunner {
 
 export const CODER_TOOLS = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash', 'Skill', 'TodoWrite'];
 /** Web tools run on the provider's side, outside any network limit. Pushing is the orchestrator's job alone. */
-export const CODER_DENIED = ['WebSearch', 'WebFetch', 'Bash(git push:*)', 'Bash(git remote:*)', 'Bash(gh:*)'];
+export const CODER_DENIED = [
+  'WebSearch', 'WebFetch', 'Bash(git push:*)', 'Bash(git remote:*)', 'Bash(gh:*)',
+  // Killing by name reaches every process of that name on the machine, including other runs of the factory. A real
+  // onboarding run did exactly that. An agent stops what it started, by process id.
+  'Bash(pkill:*)', 'Bash(killall:*)',
+];
 export const REVIEWER_TOOLS = ['Read', 'Glob', 'Grep'];
 export const REVIEWER_DENIED = ['Edit', 'Write', 'NotebookEdit', 'Bash', 'WebSearch', 'WebFetch'];
 
@@ -184,7 +192,8 @@ export class HostClaude implements AgentRunner {
 
   async run(req: ClaudeRequest): Promise<ClaudeResult> {
     const collect = lineCollector(req.logFile);
-    const exec = await run(this.bin, buildClaudeArgs(req), { cwd: req.cwd, env: agentEnv(), input: req.prompt, timeoutMs: req.timeoutMs, signal: req.signal, onStdout: collect.onStdout, group: true });
+    // Profile values are screened once more here: nothing credential-shaped reaches the agent through this door.
+    const exec = await run(this.bin, buildClaudeArgs(req), { cwd: req.cwd, env: { ...planeEnv(req.env ?? {}, {}), ...agentEnv() }, input: req.prompt, timeoutMs: req.timeoutMs, signal: req.signal, onStdout: collect.onStdout, group: true });
     return toResult(parseStream(collect.lines()), exec, req.timeoutMs);
   }
 }

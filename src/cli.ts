@@ -232,7 +232,7 @@ async function cmdOnboard(argv: string[]): Promise<number> {
       // The agent starts the repository's own commands on this machine. Only on request, and with model access only.
       const config = loadConfig(v.config);
       log('onboarding agent: working out how the repository is verified (this runs its commands here)');
-      const a = await agentProposal(new HostClaude(), config.root, work, { model: v.model ?? config.registry.agent.model, maxTurns: config.registry.agent.maxTurns, timeoutMs: config.registry.agent.timeoutMinutes * 60_000, logFile: join(temp, 'onboarder.jsonl') });
+      const a = await agentProposal(new HostClaude(), config.root, work, { model: v.model ?? config.registry.agent.model, maxTurns: config.registry.agent.maxTurns, timeoutMs: config.registry.agent.timeoutMinutes * 60_000, logFile: join(v['out-dir'] ? resolve(v['out-dir']) : temp, 'onboarder.jsonl') });
       log(`onboarding agent finished ($${a.costUsd.toFixed(2)} by the CLI's estimate)`);
       if (a.proposal) {
         profile = a.proposal.profile;

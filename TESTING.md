@@ -91,3 +91,23 @@ Real runs:
 
 Not exercised for real: the onboarding agent (`onboard --agent`), a screenshot rendered on GitHub, and a repair round
 driven by a failing generated check with the real model.
+
+## Services, and more real runs (same day)
+
+`TFL_DOCKER_TESTS=1 npx vitest run`: 199 passed, 0 skipped. `npm test` without Docker skips 7.
+
+- `tests/services.test.ts` (7): the profile schema, the two variables per service, container arguments (no mount, port
+  published on this machine only), and against real Docker: host mode with two benches on separate ports, container mode
+  reached by name and still reachable after the internet is cut, a service that dies reported as "could not run".
+- **Real MySQL** (`mysql:8.4`) for an open-source Fastify application: started by the factory on a free port, and the
+  application's own create, migrate and seed commands passed against it in every round.
+- **Onboarding agent, real**, on six repositories (Python with a Next.js dashboard, Node.js, NestJS, Next.js, React,
+  Fastify): each proposal was proved on a clean copy of the base. It left out what it could not get working and said why.
+- **Real tasks, real draft pull requests** on four of the owner's repositories, including one with screenshots taken in a
+  real browser and served from a separate evidence branch.
+- **The base-branch rule on real repositories** whose main branch is `master`: refused until authorised and named.
+
+Found by these runs and fixed, each with a test: a readiness command that passes against a database image's temporary
+server; a credential screen that refused plain stand-ins such as `root_password`; an onboarding agent that stopped its
+own processes with `pkill` and took another run down with it (agents are now denied `pkill` and `killall`); local folder
+paths in text that leaves the machine.

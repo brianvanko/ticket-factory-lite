@@ -57,6 +57,18 @@ const ProfileSchema = z.object({
   /** Synthetic values only. A name or value that looks like a real credential is refused. */
   env: z.record(z.string()).default({}),
   api: z.object({ openapi: z.string() }).strict().optional(),
+  /**
+   * Databases, caches and the like that the commands and the application need. Each is started as a throwaway container
+   * for one verification run. A command finds it through NAME_HOST and NAME_PORT; an `env` value may hold ${NAME_HOST}.
+   */
+  services: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/, 'service names are lower-case letters, digits and dashes'), z.object({
+    image: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/, 'not an image name'),
+    port: z.number().int().min(1).max(65535),
+    env: z.record(z.string()).default({}),
+    command: z.string().optional(),
+    ready: z.object({ command: z.string().optional(), timeoutSeconds: z.number().positive().default(90) }).strict().default({}),
+    memory: z.string().default('1g'),
+  }).strict()).default({}),
   blackbox: z.object({ required: z.boolean().default(false) }).strict().default({}),
   acceptance: z.object({ required: z.boolean().default(false) }).strict().default({}),
   review: z.object({ required: z.boolean().default(true) }).strict().default({}),

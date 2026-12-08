@@ -21,6 +21,9 @@ repository:
   "start": "one command that starts the application for testing, or leave it out",
   "readinessUrl": "http://localhost:PORT/path that answers once it is usable, or leave it out",
   "env": { "NAME": "synthetic values the commands need; never a real credential" },
+  "services": {
+    "postgres": { "image": "postgres:16", "port": 5432, "env": { "POSTGRES_USER": "test", "POSTGRES_PASSWORD": "test-password", "POSTGRES_DB": "app_test" }, "readyCommand": "pg_isready -U test" }
+  },
   "openapi": "path to an OpenAPI document in the repository, or leave it out",
   "journeys": [
     { "name": "a visitor sees the home page", "steps": [{ "open": "/", "expect": { "status": 200, "visible": ["Welcome"] } }] },
@@ -44,6 +47,16 @@ Rules:
 - A variable in `env` whose name looks like a secret (SECRET, TOKEN, KEY, PASSWORD, AUTH, DATABASE_URL) must have a value
   that is plainly a stand-in: one that contains `test`, `dummy`, `fake` or `synthetic`, or a URL on localhost. The factory
   refuses anything else, and anything shaped like a real key.
-- If the application cannot start here without a database or another service, do not fake it. Leave `start` and `journeys`
-  out and say in `notes` exactly what it needs.
+- **Databases, caches and queues go in `services`.** If the tests or the application need one that has a public image
+  (PostgreSQL, MySQL, MongoDB, Redis and the like), declare it: the image with a version tag, the port it listens on,
+  stand-in credentials in its `env`, and a `readyCommand` that exits 0 inside that container once it accepts work. The
+  factory starts each service fresh for every verification run, with nothing in it, and sets two variables per service,
+  named after it in upper case: for a service called `postgres`, `POSTGRES_HOST` and `POSTGRES_PORT`. The port is NOT the
+  usual one on this machine, so every command and every `env` value must use those variables: in `env` write
+  `"DATABASE_URL": "postgresql://test:test-password@${POSTGRES_HOST}:${POSTGRES_PORT}/app_test"`; in a command the shell
+  expands `$POSTGRES_HOST`. Put what prepares an empty database (create, migrate, seed) in `setup` or in front of the
+  command that needs it. To try this here, start the same image yourself with `docker run -d -p 127.0.0.1::PORT ...`,
+  export the two variables to match, run the commands, and remove the container before you answer.
+- If the application needs something that has no public image (a sibling service from another repository, a paid outside
+  API), do not fake it. Leave out what cannot work and say in `notes` exactly what it needs.
 - Stop anything you started before you answer.

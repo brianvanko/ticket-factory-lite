@@ -191,3 +191,6 @@ Actual test results are recorded in `README.md` under "What was tested".
   journey on a clean copy of the base commit.
 - **Pull request body.** Result first, a Mermaid diagram drawn by the reviewer (cleaned to an inert subset), screenshots
   for UI changes on a separate evidence branch, long text folded.
+- **Services.** A profile can name databases and caches. Each is a throwaway container per bench, found through
+  `NAME_HOST` and `NAME_PORT`, on a free host port in host mode and on a network with no route out in container mode.
+  The reference does this with a Compose stack per workspace; here it is a list of images, to keep one start command.

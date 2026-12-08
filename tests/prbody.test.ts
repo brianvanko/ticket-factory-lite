@@ -188,6 +188,17 @@ describe('the pull request body', () => {
     expect(host.opened[0]!.body).toContain('["app.txt"]:::changed');
   });
 
+  it('text that leaves the machine names the artifacts folder, never the path to it', async () => {
+    const { go, host } = uiSetup();
+    const { report, artifactsDir } = await go();
+    expect(report.artifacts).toBe(artifactsDir);
+    expect(host.opened[0]!.body).not.toContain(artifactsDir);
+    expect(host.opened[0]!.body).toMatch(/Artifacts \(logs, evidence, full report\): kept on the machine that ran the factory, in the folder `a`/);
+    expect(renderTicketComment(report)).not.toContain(artifactsDir);
+    // A link to a CI run is shown as it is.
+    expect(renderTicketComment({ ...report, artifacts: 'https://example.invalid/run/1' })).toContain('Artifacts: https://example.invalid/run/1');
+  });
+
   it('a ticket comment about an infrastructure error is one short line without local paths', () => {
     const r = { runId: 'ab12c', status: 'infra_error', reason: 'git --git-dir /private/var/folders/_4/x/T/tfl-run-ab12c/base.git add -A exited 1: The following paths are ignored\n.claude\nhint: Use -f', rounds: [], repairAttempts: 0, repairLimit: 3, artifacts: 'https://example.invalid/run/1' } as unknown as RunReport;
     const c = renderTicketComment(r);

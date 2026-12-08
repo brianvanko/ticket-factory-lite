@@ -43,7 +43,9 @@ const SECRET_VALUE =
  */
 const STAND_IN_WORD = /(^|[^A-Za-z0-9])(test|testing|dummy|fake|synthetic|example|placeholder|changeme|not-?real|local|dev|development)([^A-Za-z0-9]|$)/i;
 const LOCAL_URL = /^[a-z][a-z0-9+.-]*:\/\/([^@/\s]*@)?(localhost|127\.0\.0\.1|\[::1\])([:/?]|$)/i;
-export const isStandIn = (value: string): boolean => STAND_IN_WORD.test(value) || LOCAL_URL.test(value);
+/** Made only of the words people use for throwaway credentials (`root_password`, `postgres`, `yes`), and short. */
+const PLAIN_WORDS = /^((test|testing|dummy|fake|synthetic|example|placeholder|changeme|local|dev|root|admin|user|password|passwd|pass|pw|secret|db|database|mysql|mariadb|postgres|mongo|redis|app|my|yes|no|true|false|on|off|\d{1,6})[-_.]?)+$/i;
+export const isStandIn = (value: string): boolean => STAND_IN_WORD.test(value) || LOCAL_URL.test(value) || (value.length <= 40 && PLAIN_WORDS.test(value));
 
 export class RealCredentialError extends Error {
   constructor(readonly names: string[]) {

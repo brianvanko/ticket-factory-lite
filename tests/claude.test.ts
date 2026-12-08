@@ -31,6 +31,9 @@ describe('Claude Code arguments', () => {
     expect(value('--allowedTools')).toBe('Read,Edit,Write,Glob,Grep,Bash,Skill,TodoWrite');
     expect(value('--disallowedTools')).toContain('Bash(git push:*)');
     expect(value('--disallowedTools')).toContain('WebFetch');
+    // Killing by name would reach other runs on the same machine.
+    expect(value('--disallowedTools')).toContain('Bash(pkill:*)');
+    expect(value('--disallowedTools')).toContain('Bash(killall:*)');
     expect(value('--max-budget-usd')).toBe('2.50');
     expect(value('--json-schema')).toBe('{"type":"object"}');
     expect(value('--add-dir')).toBe('/skills');

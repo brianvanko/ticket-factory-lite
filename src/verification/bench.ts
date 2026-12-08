@@ -8,6 +8,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run, shq, type ExecResult } from '../util/exec.js';
 import { planeEnv } from '../util/plane-env.js';
+import { interpolate, ServiceSet, type ServiceSpecs } from './services.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const RUNNER_FILES = ['journey-runner.mjs', 'openapi.mjs'].map((f) => join(HERE, f));
@@ -86,23 +87,44 @@ const inside = (root: string, rel: string): string => {
 /** Runs commands on this machine, in the checkout, with the allowlisted environment only. */
 export class HostBench implements Bench {
   readonly kind = 'host' as const;
-  private readonly env: Record<string, string>;
+  private env: Record<string, string>;
   private app: ChildProcess | null = null;
   private appExited = false;
+  private readonly services: ServiceSet | null;
+  private readonly ownsServices: boolean;
+  private servicesUp = false;
 
+  /**
+   * `services`: what the profile names (this bench then starts them and removes them), or a set that is already managed
+   * by the caller and shared for a while (this bench uses it and leaves it running).
+   */
   constructor(
     private readonly dir: string,
-    synthetic: Record<string, string> = {},
+    private readonly synthetic: Record<string, string> = {},
+    services?: ServiceSpecs | ServiceSet,
   ) {
     // Throws RealCredentialError if a profile value looks like a real credential.
     this.env = { ...planeEnv(synthetic), CI: '1' };
+    this.ownsServices = !(services instanceof ServiceSet);
+    this.services = services instanceof ServiceSet ? services : services && Object.keys(services).length ? new ServiceSet(services, 'host') : null;
   }
 
-  exec(command: string, opts: BenchExec = {}): Promise<ExecResult> {
+  /** Starts the services on first use, and tells every later command where they are. Throws when one is not ready. */
+  private async ready(signal?: AbortSignal): Promise<void> {
+    if (!this.services || this.servicesUp) return;
+    await this.services.start(signal);
+    const found = this.services.env();
+    this.env = { ...this.env, ...found, ...interpolate(this.synthetic, found) };
+    this.servicesUp = true;
+  }
+
+  async exec(command: string, opts: BenchExec = {}): Promise<ExecResult> {
+    await this.ready(opts.signal);
     return run('sh', ['-c', command], { cwd: this.dir, env: this.env, timeoutMs: opts.timeoutMs, logFile: opts.logFile, signal: opts.signal, group: true });
   }
 
   async startApp(command: string, logFile: string): Promise<void> {
+    await this.ready();
     mkdirSync(dirname(logFile), { recursive: true });
     const out = openSync(logFile, 'a');
     this.appExited = false;
@@ -158,6 +180,8 @@ export class HostBench implements Bench {
       }
     }
     this.app = null;
+    if (this.services && this.ownsServices) await this.services.stop();
+    this.servicesUp = false;
   }
 }
 
@@ -170,16 +194,19 @@ const rand = (): string => randomBytes(4).toString('hex');
 export class DockerBench implements Bench {
   readonly kind = 'docker' as const;
   private name: string | null = null;
-  private readonly envArgs: string[];
+  private envArgs: string[];
+  private readonly services: ServiceSet | null;
 
   constructor(
     private readonly image: string,
     private readonly checkout: string,
-    synthetic: Record<string, string> = {},
+    private readonly synthetic: Record<string, string> = {},
     private readonly memory = '4g',
+    services: ServiceSpecs = {},
   ) {
     planeEnv(synthetic); // screens the profile's values
     this.envArgs = Object.entries({ ...synthetic, CI: '1' }).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
+    this.services = Object.keys(services).length ? new ServiceSet(services, 'docker') : null;
   }
 
   private dock(args: string[], opts: Parameters<typeof run>[2] = {}): Promise<ExecResult> {
@@ -188,10 +215,18 @@ export class DockerBench implements Bench {
 
   private async start(): Promise<string> {
     if (this.name) return this.name;
+    if (this.services) await this.services.start();
     const name = `tfl-bench-${rand()}`;
     const started = await this.dock(['run', '-d', '--name', name, '--memory', this.memory, '--pids-limit', '2048', '--security-opt', 'no-new-privileges', this.image, 'sleep', 'infinity']);
     if (started.code !== 0) throw new Error(`could not start a verification container from ${this.image}: ${started.stderr.trim().slice(-300)}`);
     this.name = name;
+    if (this.services) {
+      // The services sit on a network with no route out. The bench joins it and keeps its own way to the registries.
+      const joined = await this.dock(['network', 'connect', this.services.network!, name]);
+      if (joined.code !== 0) throw new Error(`could not connect the verification container to its services: ${joined.stderr.trim().slice(-200)}`);
+      const found = this.services.env();
+      this.envArgs = Object.entries({ ...this.synthetic, ...found, ...interpolate(this.synthetic, found), CI: '1' }).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
+    }
     await this.copyIn(`${this.checkout}/.`, '.');
     return name;
   }
@@ -286,5 +321,6 @@ export class DockerBench implements Bench {
   async stop(): Promise<void> {
     if (this.name) await this.dock(['rm', '-f', '-v', this.name]);
     this.name = null;
+    if (this.services) await this.services.stop();
   }
 }
