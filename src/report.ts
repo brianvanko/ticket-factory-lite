@@ -46,7 +46,7 @@ export interface RoundRecord {
   /** False when hidden test files ran with the network attached (host verification). */
   acceptanceIsolated?: boolean;
   /** Result of each agent-written acceptance check in this round, by its plain-word title. */
-  generatedResults?: { title: string; passed: boolean | null }[];
+  generatedResults?: { title: string; passed: boolean | null; detail?: string }[];
   review?: { valid: boolean; passed: boolean; review: Review | null; problems: string[]; attempts: number };
   gates: GateSummary[];
   passed: boolean;
@@ -68,6 +68,8 @@ export interface RunReport {
   durationMs: number;
   modes: { agent: string; verification: string; modelAccess: string; localOnly: boolean; dryRun: boolean };
   notes: string[];
+  /** What the profile did on the untouched base commit, before any agent ran. */
+  baseline?: { setup: Check[]; checks: Check[]; blackbox?: { status: string; detail: string } };
   /** The plan written before the code, when the planning step ran. */
   plan?: Plan;
   /** Acceptance checks an agent wrote from the task before the code existed, and what became of each file. */
@@ -301,6 +303,11 @@ export function renderReport(r: RunReport): string {
     '',
   ];
   if (r.notes.length) out.push('## Notes', '', ...r.notes.map((n) => `- ${n}`), '');
+  if (r.baseline && r.baseline.setup.length + r.baseline.checks.length > 0) {
+    out.push('## The profile on the untouched base commit', '', ...checksTable([...r.baseline.setup, ...r.baseline.checks]), '');
+    if (r.baseline.blackbox) out.push(`Browser and API verification on the base: ${mark(r.baseline.blackbox.status)}. ${r.baseline.blackbox.detail}`, '');
+    for (const c of [...r.baseline.setup, ...r.baseline.checks].filter((c) => c.status !== 'passed')) out.push(`<details><summary>${c.id} output on the base (end)</summary>`, '', '```', c.tail.slice(-3000), '```', '</details>', '');
+  }
   if (r.plan) out.push('## Plan written before the code', '', r.plan.summary, '', ...r.plan.steps.map((st, i) => `${i + 1}. ${st}`), '');
   if (r.generatedAcceptance) {
     out.push('## Acceptance checks written before the code', '', 'By a separate agent, from the ticket and the base commit alone. The coder never saw them.', '');
@@ -316,6 +323,10 @@ export function renderReport(r: RunReport): string {
     for (const c of [...round.setup, ...round.checks].filter((c) => c.status !== 'passed')) out.push(`<details><summary>${c.id} output (end)</summary>`, '', '```', c.tail.slice(-3000), '```', '</details>', '');
     if (round.blackbox) out.push('Browser and API verification:', '', ...blackboxLines(round.blackbox), '');
     if (round.acceptance) out.push(sealedLine(round.acceptance, round.acceptanceIsolated), '');
+    // For checks an agent wrote from the task, the factory's own reason is shown: it is how a fault in the check, or in
+    // the factory's reading of the test runner, is told apart from a fault in the change.
+    const notPassed = (round.generatedResults ?? []).filter((g) => g.passed !== true);
+    if (notPassed.length) out.push('Agent-written acceptance checks that did not pass in this round:', ...notPassed.map((g) => `- ${g.title.slice(0, 200)}: ${g.passed === false ? 'failed' : 'did not run'} (${g.detail ?? 'no detail'})`), '');
     if (round.review) {
       const rv = round.review.review;
       out.push(rv ? `Independent review: **${rv.verdict.replace(/_/g, ' ')}**. ${rv.summary}` : `Independent review could not be used: ${round.review.problems.join('; ')}`, '');

@@ -69,7 +69,7 @@ export function makeFactory(remoteUrl: string, o: { profile?: string; registryEx
   writeFileSync(join(root, 'profiles', 'p.yaml'), o.profile ?? DEFAULT_PROFILE);
   writeFileSync(
     join(root, 'repositories.yaml'),
-    `organization: acme\n${o.registryExtra ?? ''}\nrepositories:\n  app:\n    repository: acme/app\n    url: ${remoteUrl}\n    jiraProjects: [APP]\n    profile: p\n${o.repoExtra ?? ''}`,
+    `organization: acme\n${o.registryExtra ?? 'limits: { baseline: false }\n'}\nrepositories:\n  app:\n    repository: acme/app\n    url: ${remoteUrl}\n    jiraProjects: [APP]\n    profile: p\n${o.repoExtra ?? ''}`,
   );
   return loadConfig(join(root, 'repositories.yaml'));
 }

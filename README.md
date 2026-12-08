@@ -52,6 +52,7 @@ Useful options (all of them: `npm run factory -- help`):
 | `--budget <usd>` | Stops when the agent runs have cost this much, by the CLI's own estimate |
 | `--jira-mock <file or folder>` | Reads the issue from a JSON file instead of Jira, and turns Jira writes off |
 | `--agent-mode`, `--verify-mode` | `host` or `docker` (see Security) |
+| `--no-baseline` | Skips the check of the profile on the untouched base commit (on by default) |
 
 Exit codes: `0` success, `1` verification did not pass (or time or budget ran out), `2` the request was rejected or the
 infrastructure failed, `3` the change broke a security policy.
@@ -62,20 +63,23 @@ infrastructure failed, `3` the change broke a security policy.
 2. Resolves the repository against the allowlist, then the base branch (below).
 3. Creates a temporary folder, fetches the base branch once, and makes the agent's workspace on a new branch.
 4. Installs dependencies and copies the chosen skills in.
-5. **Plans** (a read-only agent run): which files, which steps, what "done" means. The plan guides the coder and is shown in the PR.
-6. **Writes the acceptance checks before the code** (a separate agent run, in its own copy): tests taken from the task
+5. **Checks the base first**: runs the profile's setup, commands, application start and standing journeys on the
+   untouched base commit. If a mandatory one fails there, no change could pass, so the run stops before any agent is
+   paid for and says which command is broken.
+6. **Plans** (a read-only agent run): which files, which steps, what "done" means. The plan guides the coder and is shown in the PR.
+7. **Writes the acceptance checks before the code** (a separate agent run, in its own copy): tests taken from the task
    alone. The factory keeps the files that fail on the base commit and never shows them to the coder.
-7. Runs Claude Code headless as the coder, with explicit tool permissions and no GitHub or Jira credential.
-8. Turns the agent's work into a patch and validates it: protected files, test policy, dependencies, symlinks, secrets.
-9. Builds a clean candidate (base commit + validated patch) and runs on it, itself:
+8. Runs Claude Code headless as the coder, with explicit tool permissions and no GitHub or Jira credential.
+9. Turns the agent's work into a patch and validates it: protected files, test policy, dependencies, symlinks, secrets.
+10. Builds a clean candidate (base commit + validated patch) and runs on it, itself:
    - **Deterministic verification**: every command of the repository's profile; the result is the exit code.
    - **Black-box verification**: starts the application, waits for readiness, runs journeys in a real browser
      (Playwright) and over HTTP, validates API responses against the OpenAPI document.
-   - **Hidden acceptance**: the checks from step 6, plus any cases a person wrote. The coder never sees either.
+   - **Hidden acceptance**: the checks written before the code, plus any cases a person wrote. The coder never sees either.
    - **Independent review**: a second Claude Code run with read-only tools, a reviewer brief and a structured verdict.
-10. If any mandatory gate failed, sends the failures back to the agent and repeats **every** gate. At most three repairs.
-11. Pushes the verified commit to `factory/<task>-<run id>` and opens a **draft** PR against the selected base.
-12. Comments on the Jira ticket if that is switched on, writes the report and evidence, deletes the temporary folder.
+11. If any mandatory gate failed, sends the failures back to the agent and repeats **every** gate. At most three repairs.
+12. Pushes the verified commit to `factory/<task>-<run id>` and opens a **draft** PR against the selected base.
+13. Comments on the Jira ticket if that is switched on, writes the report and evidence, deletes the temporary folder.
 
 A gate that cannot run (the application does not start, the browser is missing, the reviewer returns nothing usable) is
 reported as a failure of that gate. It is never skipped in silence and never counted as passed.

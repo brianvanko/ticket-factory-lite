@@ -65,6 +65,13 @@ describe('credential separation', () => {
     for (const k of ['FACTORY_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'GH_APP_PRIVATE_KEY', 'GH_APP_ID', 'JIRA_API_TOKEN', 'JIRA_EMAIL', 'NPM_TOKEN', 'DATABASE_URL', 'SSH_AUTH_SOCK', 'ACTIONS_RUNTIME_TOKEN']) expect(env).not.toHaveProperty(k);
   });
 
+  it('an unset secret that arrives as an empty string does not shadow the one that is set', () => {
+    const env = agentEnv({ PATH: '/usr/bin', ANTHROPIC_API_KEY: '', CLAUDE_CODE_OAUTH_TOKEN: 'oauth-token' });
+    expect(env).not.toHaveProperty('ANTHROPIC_API_KEY');
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('oauth-token');
+    expect(modelAuthKind({ ANTHROPIC_API_KEY: '', CLAUDE_CODE_OAUTH_TOKEN: 't' })).toBe('Claude Code OAuth token');
+  });
+
   it('names the model access in use', () => {
     expect(modelAuthKind({ CLAUDE_CODE_USE_BEDROCK: '1' })).toBe('Amazon Bedrock');
     expect(modelAuthKind({ ANTHROPIC_API_KEY: 'k' })).toBe('Anthropic API key');

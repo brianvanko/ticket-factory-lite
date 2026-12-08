@@ -103,7 +103,9 @@ export const MODEL_AUTH_VARS = [
 
 export function agentEnv(host: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const k of [...HOST_VARS, ...MODEL_AUTH_VARS]) if (host[k] !== undefined) env[k] = host[k]!;
+  // An empty value is left out: a CI system passes an unset secret as an empty string, and an empty key must not
+  // shadow the credential that is set.
+  for (const k of [...HOST_VARS, ...MODEL_AUTH_VARS]) if (host[k] !== undefined && host[k] !== '') env[k] = host[k]!;
   return { ...env, CI: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', GIT_TERMINAL_PROMPT: '0' };
 }
 

@@ -111,3 +111,15 @@ Found by these runs and fixed, each with a test: a readiness command that passes
 server; a credential screen that refused plain stand-ins such as `root_password`; an onboarding agent that stopped its
 own processes with `pkill` and took another run down with it (agents are now denied `pkill` and `killall`); local folder
 paths in text that leaves the machine.
+
+## The base check (same day)
+
+`npm test`: 200 passed, 7 skipped (the Docker tests; 199 of 199 at their last full run, before the tests below were added).
+
+- `tests/baseline.test.ts` (7): a base that passes; a mandatory command, a setup step or an application start that fails
+  on the base stops the run before any agent runs, at no cost; an optional check does not; the switch.
+- Real: a profile whose install skipped the development tools was stopped in 27 seconds at $0, naming the three
+  commands. With the profile corrected, the same task on the Fastify application passed every gate against a real
+  MySQL, first time.
+- Found and fixed on the way: tests run with `tsx --test` were not recognised as Node's test runner, so a passing
+  agent-written acceptance check was reported as failed.

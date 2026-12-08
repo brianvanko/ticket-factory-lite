@@ -46,6 +46,8 @@ export interface RunOptions {
   /** Open a new PR even though an open factory PR for this ticket exists. */
   allowDuplicate?: boolean;
   keepWorkspace?: boolean;
+  /** Override the registry: check the profile on the untouched base commit before any agent runs. */
+  baseline?: boolean;
   /** Override the registry: run, or skip, the planning step and the acceptance author. */
   plan?: boolean;
   acceptanceAuthor?: boolean;
@@ -244,6 +246,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     const workspace = join(runDir, 'workspace');
     await cloneAt(baseGit, baseSha, workspace, branch);
 
+    const visibleJourneys = join(root, 'journeys', repo.key);
     const hostVerify = registry.verification.mode === 'host';
     const makeBench = (dir: string): Bench => {
       const b = deps.makeBench ? deps.makeBench(dir, profile) : hostVerify ? new HostBench(dir, profile.env, profile.services) : new DockerBench(profile.image ?? registry.verification.image, dir, profile.env, registry.verification.memory, profile.services);
@@ -253,6 +256,46 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     if (registry.agent.mode === 'host') report.notes.push('The agent ran on the host without a sandbox (agent.mode: host). Use docker mode for unattended runs on proprietary code.');
 
     // 7: dependencies for the agent. A base commit that cannot be set up is not something a coding agent can repair.
+    // First, the base itself. A profile that does not pass on the untouched base commit cannot be passed by any change,
+    // so the run stops here, before a single agent has been paid for.
+    const wantBaseline = opts.baseline ?? registry.limits.baseline;
+    const wantAuthor = (opts.acceptanceAuthor ?? registry.agent.acceptanceAuthor) && Boolean(profile.testFiles);
+    let baseBench: Bench | null = null;
+    if (wantBaseline || wantAuthor) {
+      const baseDir = join(runDir, 'base');
+      await cloneAt(baseGit, baseSha, baseDir);
+      baseBench = makeBench(baseDir);
+      const ctx = { artifacts: artifactsDir, rel: 'baseline', signal: deadline.signal };
+      log(wantBaseline ? 'checking the profile on the untouched base commit' : 'setting up a clean copy of the base commit');
+      const setup = await runSetup(baseBench, profile, ctx);
+      report.baseline = { setup, checks: [] };
+      const badSetup = setup.find((c) => c.status !== 'passed');
+      if (badSetup) {
+        await baseBench.stop();
+        finish(deadline.signal.aborted ? 'timeout' : 'infra_error', `Setup fails on the untouched base commit: \`${badSetup.command}\` ${badSetup.status.replace(/_/g, ' ')}${badSetup.note ? ` (${badSetup.note})` : ''}. No agent was run. See ${badSetup.log}.`);
+        return await done();
+      }
+      if (wantBaseline) {
+        const checks = await runVerification(baseBench, profile, ctx);
+        report.baseline.checks = checks;
+        const broken: string[] = mandatoryFailures(checks).map((c) => `\`${c.command}\` ${c.status.replace(/_/g, ' ')}${c.exitCode !== null ? ` (exit ${c.exitCode})` : ''}`);
+        if (broken.length === 0 && profile.start) {
+          const app = await startApp(baseBench, profile, artifactsDir, 'baseline', deadline.signal);
+          const set = await runJourneySet(baseBench, profile, app, visibleJourneys, { artifacts: artifactsDir, capturesRel: join('baseline', 'blackbox'), signal: deadline.signal });
+          const bb = judgeBlackbox(profile, app, set);
+          report.baseline.blackbox = { status: bb.status, detail: bb.detail };
+          if (bb.status === 'failed' || bb.status === 'could_not_run') broken.push(`browser and API verification ${bb.status.replace(/_/g, ' ')}: ${bb.detail}`);
+          await baseBench.appLog(join(artifactsDir, app.log));
+        }
+        if (broken.length > 0) {
+          await baseBench.stop();
+          finish(deadline.signal.aborted ? 'timeout' : 'infra_error', `The profile does not pass on the untouched base commit, so no change could pass it: ${broken.join('; ')}. No agent was run. Fix the base branch or the profile (a check that is known to fail can be marked \`mandatory: false\`), then run again. Logs are under baseline/.`);
+          return await done();
+        }
+        log(`base commit passes the profile: ${checks.length} command(s)${report.baseline.blackbox ? `, ${report.baseline.blackbox.detail}` : ''}`);
+      }
+    }
+
     // The agent needs what the repository's own commands need: the profile's synthetic values, and its services. On the
     // host they are started once for the agent's use and kept until the run ends; verification starts its own, fresh.
     const hasServices = Object.keys(profile.services).length > 0;
@@ -290,7 +333,6 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
 
     const rules = rulesFor(profile, { allowDependencyChanges: opts.allowDependencyChanges, testChanges: opts.testChanges });
     const acc = acceptanceDirs(acceptanceRoot(), repo.key, task.id);
-    const visibleJourneys = join(root, 'journeys', repo.key);
     const model = opts.model ?? registry.agent.model;
     let feedback = '';
 
@@ -305,11 +347,14 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       if (p.plan) report.plan = p.plan;
       else report.notes.push(`There is no plan: ${p.problem}. The coder worked from the task alone.`);
     }
-    if ((opts.acceptanceAuthor ?? registry.agent.acceptanceAuthor) && !deadline.signal.aborted) {
+    if ((opts.acceptanceAuthor ?? registry.agent.acceptanceAuthor) && !baseBench && !deadline.signal.aborted) {
+      report.generatedAcceptance = { checks: [], note: 'the profile has no testFiles command, so acceptance checks cannot be written or run for this repository' };
+    }
+    if (wantAuthor && baseBench && !deadline.signal.aborted) {
       log('writing acceptance checks from the task, before any code');
       const a = await authorAcceptance({
         agent: deps.agent, root, task, profile, baseGit, baseSha, runDir, artifacts: artifactsDir,
-        testPaths: rules.testPaths, protectedPaths: rules.protectedPaths, setupFirst: registry.agent.mode === 'host', makeBench, agentEnv: agentEnvExtra, agentServices,
+        testPaths: rules.testPaths, protectedPaths: rules.protectedPaths, setupFirst: registry.agent.mode === 'host', baseBench, agentEnv: agentEnvExtra, agentServices,
         model, maxTurns: registry.agent.maxTurns, timeoutMs: Math.min(registry.agent.timeoutMinutes * 60_000, remainingMs()), maxBudgetUsd: budgetLeft(), signal: deadline.signal,
       });
       report.costUsd += a.costUsd;
@@ -317,6 +362,8 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       report.generatedAcceptance = { checks: a.checks.map(({ dir: _dir, ...c }) => c), ...(a.note ? { note: a.note } : {}) };
       log(`acceptance checks: ${a.checks.filter((c) => c.kept).length} kept, ${a.checks.filter((c) => !c.kept).length} thrown away${a.note ? ` (${a.note})` : ''}`);
     }
+    // The clean copy of the base has done its work.
+    await baseBench?.stop();
     // Every hidden case made of test files: the ones a person wrote count together as one; each generated file is its own.
     const overlayGroups: OverlayGroup[] = [
       ...(acc.overlayDirs.length ? [{ dirs: acc.overlayDirs }] : []),
@@ -466,7 +513,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
             overlay = await runOverlayGroups(b, profile, overlayGroups, deadline.signal);
             round.acceptanceIsolated = overlay.every((x) => x.isolated);
             // Which generated checks passed in this round, for the pull request. Person-written cases are never named.
-            round.generatedResults = overlay.filter((x) => x.title).map((x) => ({ title: x.title!, passed: x.passed }));
+            round.generatedResults = overlay.filter((x) => x.title).map((x) => ({ title: x.title!, passed: x.passed, detail: x.detail }));
           } finally {
             await b.stop();
           }

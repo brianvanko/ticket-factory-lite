@@ -61,7 +61,8 @@ export interface AuthorInput {
   agentServices?: ServiceSet | null;
   /** Install dependencies in the author's copy first (host agent mode). In a container the agent installs them itself. */
   setupFirst: boolean;
-  makeBench: (dir: string) => Bench;
+  /** A bench on a clean copy of the base commit, with setup already run. The files are tried there. */
+  baseBench: Bench;
   model: string;
   maxTurns: number;
   timeoutMs: number;
@@ -131,19 +132,10 @@ export async function authorAcceptance(o: AuthorInput): Promise<AuthorRun> {
   if (candidates.length === 0) return { checks, costUsd, note: 'the acceptance author left no usable new test file' };
 
   // Each file goes into a folder of its own, at its repository path, and is tried on a clean copy of the base commit.
-  const baseDir = join(o.runDir, 'acceptance-base');
-  await cloneAt(o.baseGit, o.baseSha, baseDir);
-  const bench = o.makeBench(baseDir);
+  const bench = o.baseBench;
   const runner = detectRunner(o.profile.testFiles);
   const timeoutMs = o.profile.commandTimeoutMinutes * 60_000;
-  try {
-    for (const command of o.profile.setup) {
-      const r = await bench.exec(command, { timeoutMs, signal: o.signal });
-      if (r.code !== 0) {
-        for (const c of candidates) c.reason = 'setup failed on the base commit, so the file could not be tried';
-        return { checks, costUsd, note: 'setup failed on the base commit while trying the acceptance checks' };
-      }
-    }
+  {
     for (const [i, c] of candidates.entries()) {
       const staged = join(o.runDir, 'generated', String(i + 1));
       mkdirSync(dirname(join(staged, c.path)), { recursive: true });
@@ -162,8 +154,6 @@ export async function authorAcceptance(o: AuthorInput): Promise<AuthorRun> {
         c.dir = staged;
       }
     }
-  } finally {
-    await bench.stop();
   }
   const kept = checks.filter((c) => c.kept);
   return { checks, costUsd, ...(kept.length === 0 ? { note: 'none of the acceptance author\'s files failed on the base commit in a usable way' } : {}) };

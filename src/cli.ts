@@ -41,6 +41,7 @@ const HELP = `ticket-factory-lite: one task, one ephemeral run, one verified dra
     --allow-duplicate            open a PR even if this ticket already has an open factory PR
     --acceptance <dir>           root of hidden acceptance cases (default: ./acceptance or FACTORY_ACCEPTANCE_DIR)
     --artifacts <dir>            where to write the report and evidence (default: ./artifacts/<task>-<run>)
+    --no-baseline                skip the check of the profile on the untouched base commit (limits.baseline)
     --no-plan                    skip the planning step (on by default: agent.plan in the registry)
     --no-acceptance-author       skip the agent that writes acceptance checks before the code (agent.acceptanceAuthor)
     --keep-workspace             do not delete the temporary run folder (debugging)
@@ -89,7 +90,7 @@ async function cmdRun(argv: string[]): Promise<number> {
       'jira-report': { type: 'boolean' }, 'no-jira-report': { type: 'boolean' }, 'github-auth': { type: 'string' },
       'allow-dependency-changes': { type: 'boolean' }, 'test-changes': { type: 'string' }, 'allow-duplicate': { type: 'boolean' },
       acceptance: { type: 'string' }, artifacts: { type: 'string' }, 'keep-workspace': { type: 'boolean' }, config: { type: 'string' },
-      'no-plan': { type: 'boolean' }, 'no-acceptance-author': { type: 'boolean' },
+      'no-plan': { type: 'boolean' }, 'no-acceptance-author': { type: 'boolean' }, 'no-baseline': { type: 'boolean' },
     },
     strict: true,
   });
@@ -169,6 +170,7 @@ async function cmdRun(argv: string[]): Promise<number> {
         allowDuplicate: v['allow-duplicate'],
         keepWorkspace: v['keep-workspace'],
         ...(v['no-plan'] ? { plan: false } : {}),
+        ...(v['no-baseline'] ? { baseline: false } : {}),
         ...(v['no-acceptance-author'] ? { acceptanceAuthor: false } : {}),
       },
       {

@@ -300,6 +300,11 @@ describe('hidden acceptance', () => {
   it('reads each test runner own report of what ran', () => {
     expect(detectRunner('npx vitest run')).toBe('vitest');
     expect(detectRunner('node --test')).toBe('node-test');
+    // Seen on a real repository: the same runner, started through a TypeScript loader.
+    expect(detectRunner('npx tsx --test')).toBe('node-test');
+    expect(detectRunner('node --import tsx --test')).toBe('node-test');
+    expect(detectRunner('PATH="$PWD/.venv/bin:$PATH" python -m pytest -q')).toBe('pytest');
+    expect(detectRunner('sh run-tests.sh')).toBeNull();
     expect(reportedAsRun(' ✓ src/hidden.test.ts (3 tests) 4ms', 'src/hidden.test.ts', 'vitest')).toBe(true);
     expect(reportedAsRun(' ↓ src/hidden.test.ts (3 tests | 3 skipped)', 'src/hidden.test.ts', 'vitest')).toBe(false);
     expect(reportedAsRun('No test files found for src/hidden.test.ts', 'src/hidden.test.ts', 'vitest')).toBe(false);

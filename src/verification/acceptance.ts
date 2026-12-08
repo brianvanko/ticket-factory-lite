@@ -66,7 +66,8 @@ export function detectRunner(command: string): TestRunner {
   if (/\bvitest\b/.test(command)) return 'vitest';
   if (/\bjest\b/.test(command)) return 'jest';
   if (/\bpytest\b/.test(command)) return 'pytest';
-  if (/node\s+(\S+\s+)*--test/.test(command)) return 'node-test';
+  // Node's own test runner, started directly or through a TypeScript loader: `node --test`, `tsx --test`, `node --import tsx --test`.
+  if (/\b(node|tsx|ts-node)\b(\s+\S+)*\s+--test\b/.test(command)) return 'node-test';
   return null;
 }
 

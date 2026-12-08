@@ -103,14 +103,26 @@ jobs:
       #     role-to-assume: ${{ vars.FACTORY_BEDROCK_ROLE_ARN }}
       #     aws-region: ${{ vars.AWS_REGION }}
 
+      # Only when verification runs on the runner itself. In docker mode the browser is inside the verification image.
+      - name: Install a headless browser (host verification only)
+        if: vars.FACTORY_VERIFY_MODE == 'host'
+        run: npx playwright-core install --with-deps chromium-headless-shell
+
       - name: Run the factory
         id: factory
         env:
-          # Model access. With an API key the agent runs in a container that never holds it (agent mode docker).
+          # Model access, one of:
+          #   ANTHROPIC_API_KEY        works in both agent modes. In docker mode the agent container never holds it.
+          #   CLAUDE_CODE_OAUTH_TOKEN  from `claude setup-token`. Host agent mode only.
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # The organization's GitHub App. The factory mints a token for the one target repository and revokes it.
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Access to the target repository, one of:
+          #   the organization's GitHub App: the factory mints a token for the one target repository and revokes it.
+          #   FACTORY_GITHUB_TOKEN: a fine-grained token limited to the target repositories (Contents and Pull requests,
+          #   read and write). Simpler for a first run; the App is the one to keep.
           GH_APP_ID: ${{ vars.FACTORY_GH_APP_ID }}
           GH_APP_PRIVATE_KEY: ${{ secrets.FACTORY_GH_APP_PRIVATE_KEY }}
+          FACTORY_GITHUB_TOKEN: ${{ secrets.FACTORY_GITHUB_TOKEN }}
           JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
           JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
           JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}

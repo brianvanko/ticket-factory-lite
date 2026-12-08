@@ -130,6 +130,11 @@ const RegistrySchema = z.object({
     repairAttempts: z.number().int().min(0).default(3),
     timeoutMinutes: z.number().positive().default(90),
     budgetUsd: z.number().positive().optional(),
+    /**
+     * Before any agent runs, run the profile on the untouched base commit. If setup, a mandatory command, the application
+     * start or a standing journey fails there, the run stops: no change could pass, so nothing is spent finding that out.
+     */
+    baseline: z.boolean().default(true),
   }).strict().default({}),
   jira: z.object({
     baseUrl: z.string().url().optional(),
