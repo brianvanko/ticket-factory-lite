@@ -12,7 +12,66 @@ The factory should use that result, not rebuild that environment.
 request. The factory does not wait for the result, does not repair from it, and reports "succeeded" as soon as the pull
 request is open.
 
+### Rule for all of this work: the factory must not be able to harm the organization's pipelines
+
+The factory is a guest in the organization's CI. Everything below is built inside these limits:
+
+- **Read only.** The factory's CI credential can view executions and their logs. It cannot create, edit, delete, start,
+  stop or approve a pipeline, and it has no access to the pipeline's secrets, connectors or environments.
+- **It starts nothing itself.** A pipeline runs because a pull request was opened or a commit was pushed, through the
+  trigger the organization already has. The factory adds no trigger and no pipeline.
+- **No change to pipeline configuration, ever.** A patch that touches CI or deployment files is refused before
+  anything is pushed (`.harness/**`, `.github/**`, Jenkins, GitLab and the others in `src/patch.ts`). Keep that list
+  complete for the organization's CI, and do not add a flag that relaxes it.
+- **Bounded load.** One pull request per ticket, one ticket at a time per ticket key, and at most three repair pushes.
+  Add a limit on how many runs may be in flight across the organization, so a batch of labelled tickets cannot fill
+  the pipeline queue.
+- **Nothing that deploys.** Draft pull requests only; the factory never merges and never pushes to a branch that
+  deploys. If the pipeline deploys pull requests to a shared environment, find out what a bad build could damage
+  there (shared data, other teams' testing) before turning this on for that repository.
+- **Journeys read and click as a test user.** Against a shared environment they use a dedicated test account and do
+  not run steps that delete or bulk-change data.
+- **First use is observed.** Start with one repository and its owners' agreement, and watch the first runs' effect on
+  queue time and cost before adding more.
+
+### First: can the repository build inside the factory's containers at all?
+
+This comes before everything below. The factory's containers were proved on repositories that build entirely from
+public sources with stand-in values. A repository that depends on internal systems cannot be built or tested there yet:
+
+| Need | Today |
+|---|---|
+| Real environment values | Refused on purpose. Only stand-in values are accepted. |
+| The team's own services running beside the application | Not supported. `services` starts public images only. |
+| Packages from a private registry | Not supported. The containers reach public registries only and hold no registry credential. |
+| Base images from a private container registry | Not supported. |
+| A service reachable by the agent while it codes, in container mode | Not supported. Only verification can reach services. |
+
+The same limits apply to an agent in a vendor-hosted sandbox, and are harder to lift there, because that sandbox sits
+outside the organization's network. The factory's containers run on the organization's own CI runner, so each limit can
+be lifted with configuration and code on this side.
+
+Two ways through, per repository:
+
+- [ ] **A. Lean on the CI pipeline (start here).** The factory runs only what needs no internal access (patch policy,
+      lint, type check, review), opens the draft pull request, and the team's pipeline does the real build and tests.
+      Repairs are driven by the pipeline's failures (sections 1 and 2 below).
+      Cost: each repair takes a full pipeline run, and the agent codes without being able to run the tests.
+- [ ] **B. Make the containers able to build it.** Do this for repositories where slow repairs become a nuisance.
+  - [ ] Allow named internal registry hosts in the egress allowlist, per repository.
+  - [ ] A read-only registry credential for the setup step only. It must not reach the agent or the candidate's tests;
+        setup runs before either, and its output (installed packages) is what they get.
+  - [ ] Pull base and service images from a private container registry.
+  - [ ] Settings from a test environment of the configuration store (see "Possible later").
+  - [ ] Let a container-mode agent reach the profile's services.
+
+A profile needs a way to say "build and tests run in the pipeline, not here", so that a repository on path A does not
+fail the base check for lack of local commands.
+
 ### Open questions (answer these first)
+
+- [ ] For a first work repository: does it install only from public registries, or from an internal one? Does it need
+      other services running in order to build or to pass its unit tests?
 
 - [ ] After the tests pass and the image is built, what happens to the image before merge?
   - deployed to a preview or shared dev environment with a URL, or
