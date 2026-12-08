@@ -283,8 +283,17 @@ For local work without Jira: `npm run factory -- run --jira WEB-123 --jira-mock 
 
 ### Triggering from Jira Automation
 
-No webhook server is needed. Create an Automation rule ("when an issue transitions to Ready for factory", or a manual
-trigger) with a **Send web request** action:
+No webhook server is needed, and the factory does not watch Jira. A Jira Automation rule starts a run by sending one
+web request to GitHub. What fires the rule is your choice in Jira:
+
+| To start a run when... | Rule trigger | Condition |
+|---|---|---|
+| a label is added | Field value changed: `Labels` | Labels contains `factory` |
+| a ticket reaches a status | Issue transitioned to "Ready for factory" | none |
+| someone clicks a button on the ticket | Manual trigger | none |
+
+To set one up: Project settings → Automation → Create rule, pick the trigger and condition from the table, then add a
+**Send web request** action:
 
 - URL: `https://api.github.com/repos/<org>/<factory-repo>/dispatches`
 - Method: `POST`. Headers: `Accept: application/vnd.github+json`, `Authorization: Bearer <token>`
@@ -294,6 +303,15 @@ The token is a fine-grained token or App token limited to the factory repository
 permission `repository_dispatch` needs). Only the key travels; the ticket's text is read from Jira by the factory.
 The workflow's concurrency group allows one active run per ticket, and a run that finds an open `factory/<KEY>-*` pull
 request stops as a duplicate (`--allow-duplicate` overrides).
+
+Two things to know before relying on it:
+
+- **Whoever can fire the rule can start a run.** With a label trigger that is anyone who can edit the ticket. The factory
+  does not check who added the label. Limit the rule in Jira (for example a condition on the user who triggered it, or a
+  status only some people can set), or use the manual trigger, which Jira can restrict to a group.
+- The workflow needs the variables and secrets listed under "GitHub Actions" below, and the registry must list the
+  repository the ticket's project maps to. The registry is in this repository, so keep this repository private if the
+  names of your repositories are.
 
 ## GitHub Actions
 

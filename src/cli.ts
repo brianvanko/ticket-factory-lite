@@ -237,7 +237,11 @@ async function cmdOnboard(argv: string[]): Promise<number> {
       if (a.proposal) {
         profile = a.proposal.profile;
         journeys = a.proposal.journeys;
-        notes.unshift('The commands and journeys below were proposed by an agent that tried them in a throwaway copy.', ...a.proposal.notes);
+        // The agent's findings replace the guesses made from file names alone; what the files show about CI, Docker
+        // and agent instructions is still worth a person's eye.
+        const keep = notes.filter((n) => /^(Existing CI workflows|CI configuration found|No CI configuration|Found |There is an example env file|Agent instructions found)/.test(n));
+        notes.length = 0;
+        notes.push('The commands and journeys below were proposed by an agent that tried them in a throwaway copy.', ...a.proposal.notes, ...keep, 'This is a proposal. Nothing was registered and no access was granted.');
       } else notes.unshift(`The onboarding agent gave no usable proposal (${a.problem}). What follows is read from the repository's files only.`);
     }
     let proof: Proof | undefined;

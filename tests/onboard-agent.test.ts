@@ -34,6 +34,7 @@ describe('agent-assisted onboarding', () => {
       start: 'node server.mjs',
       readinessUrl: 'http://localhost:1/health',
       env: { NODE_ENV: 'test' },
+      openapi: 'http://localhost:8000/openapi.json (served by the running API)',
       journeys: [
         { name: 'the API lists orders', steps: [{ path: '/orders', expect: { status: 200, bodyContains: ['orders'] } }] },
         { name: 'runs a script', steps: [{ evaluate: 'fetch("https://evil.example")' }] },
@@ -46,6 +47,9 @@ describe('agent-assisted onboarding', () => {
     // A journey that is not data is left out, and the proposal says so.
     expect(r.proposal!.journeys.map((j) => j.name)).toEqual(['the API lists orders']);
     expect(r.proposal!.notes.join('\n')).toMatch(/needs nothing else to run[\s\S]*Journey 2 from the agent was not in the journey format and was left out/);
+    // An OpenAPI value that is not a file in the repository is not used (seen from the real agent).
+    expect(r.proposal!.profile).not.toHaveProperty('api');
+    expect(r.proposal!.notes.join('\n')).toMatch(/OpenAPI document that is not a file in the repository/);
     // The agent got the brief, the vendored method as a sanitised skill, and no permission bypass.
     const req = agent.seen[0]!;
     expect(req.prompt).toContain('# Role: onboarding agent');

@@ -99,6 +99,13 @@ describe('profiles', () => {
     expect(() => new HostBench('/tmp', { STRIPE_SECRET_KEY: 'whatever' })).toThrow(RealCredentialError);
     expect(() => new HostBench('/tmp', { NOTE: 'ghp_abcdefghijklmnopqrstuvwxyz0123456789' })).toThrow(RealCredentialError);
     expect(() => new HostBench('/tmp', { NODE_ENV: 'test', PORT: '3000' })).not.toThrow();
+    // A secret-looking name is accepted only with a value nobody could take for a real one.
+    expect(() => new HostBench('/tmp', { NEXTAUTH_SECRET: 'synthetic-test-secret-0123456789abcdef', DATABASE_URL: 'postgresql://app:app@localhost:5432/app', NEXTAUTH_URL: 'http://localhost:3000', JWT_SECRET: 'dummy' })).not.toThrow();
+    expect(() => new HostBench('/tmp', { NEXTAUTH_SECRET: 'k3J9xQ2mZ8vB1nR5tY7uW0pL4sD6fG' })).toThrow(RealCredentialError);
+    expect(() => new HostBench('/tmp', { STRIPE_SECRET_KEY: 'sk_live_abcdefghijklmnop1234' })).toThrow(RealCredentialError);
+    expect(() => new HostBench('/tmp', { DATABASE_URL: 'postgresql://app:hunter2secret@db.internal.example-corp.com:5432/app' })).toThrow(RealCredentialError);
+    // A real-shaped key is refused whatever the words around it say.
+    expect(() => new HostBench('/tmp', { API_KEY: 'test ghp_abcdefghijklmnopqrstuvwxyz0123456789' })).toThrow(RealCredentialError);
   });
 
   it('the registry and every shared profile shipped in this repository are valid', () => {

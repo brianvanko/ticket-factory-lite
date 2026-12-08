@@ -41,6 +41,9 @@ Rules:
   `visible`, `notVisible`, `urlPath`). A locator is one of `role` (with optional `name`), `label`, `testId`, `text`, `css`.
   Use text and roles you saw in the running application. One journey per top feature, each with at least one expectation
   that would fail if the feature broke. A journey must pass on today's code.
+- A variable in `env` whose name looks like a secret (SECRET, TOKEN, KEY, PASSWORD, AUTH, DATABASE_URL) must have a value
+  that is plainly a stand-in: one that contains `test`, `dummy`, `fake` or `synthetic`, or a URL on localhost. The factory
+  refuses anything else, and anything shaped like a real key.
 - If the application cannot start here without a database or another service, do not fake it. Leave `start` and `journeys`
   out and say in `notes` exactly what it needs.
 - Stop anything you started before you answer.

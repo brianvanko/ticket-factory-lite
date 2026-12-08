@@ -1,4 +1,5 @@
-// Copied from ticket-factory (MIT). See NOTICE.md.
+// Adapted from ticket-factory src/verify/env.ts (MIT). See NOTICE.md. One change: a variable with a secret-looking name is
+// accepted when its value is plainly a stand-in, because a profile is the only place a test value can be given here.
 /**
  * The environment the verification plane runs Docker with.
  *
@@ -36,6 +37,14 @@ const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_
 const SECRET_VALUE =
   /xox[abpors]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|AKIA[0-9A-Z]{16}|ATATT3[A-Za-z0-9_=-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|postgres(?:ql)?:\/\/[^:@/\s]+:[^@\s]{4,}@(?!localhost|127\.0\.0\.1|postgres[:/])/;
 
+/**
+ * A value nobody could mistake for a real credential: it says so in words, or it points at this machine. Applications
+ * often refuse to start without a session secret or a database URL, and a test run needs to give them one.
+ */
+const STAND_IN_WORD = /(^|[^A-Za-z0-9])(test|testing|dummy|fake|synthetic|example|placeholder|changeme|not-?real|local|dev|development)([^A-Za-z0-9]|$)/i;
+const LOCAL_URL = /^[a-z][a-z0-9+.-]*:\/\/([^@/\s]*@)?(localhost|127\.0\.0\.1|\[::1\])([:/?]|$)/i;
+export const isStandIn = (value: string): boolean => STAND_IN_WORD.test(value) || LOCAL_URL.test(value);
+
 export class RealCredentialError extends Error {
   constructor(readonly names: string[]) {
     super(`refusing to run the verification plane: these variables look like real credentials: ${names.join(', ')}. The stack gets synthetic values only.`);
@@ -46,7 +55,7 @@ export class RealCredentialError extends Error {
 /**
  * Builds the plane's environment from the allowlisted host variables and `extra`
  * (the synthetic values the stack is configured with). Throws `RealCredentialError`
- * if any variable in `extra` has a secret-looking name or value.
+ * if a variable has a credential-shaped value, or a secret-looking name with a value that is not plainly a stand-in.
  */
 export function planeEnv(extra: Record<string, string> = {}, host: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {};
@@ -57,7 +66,7 @@ export function planeEnv(extra: Record<string, string> = {}, host: NodeJS.Proces
   const merged = { ...env, ...extra };
   // The final environment is screened, not only `extra`: an allowed name can still carry a credential-shaped value.
   const suspicious = Object.entries(merged)
-    .filter(([key, value]) => (key in extra && SECRET_NAME.test(key)) || SECRET_VALUE.test(value))
+    .filter(([key, value]) => (key in extra && SECRET_NAME.test(key) && !isStandIn(value)) || SECRET_VALUE.test(value))
     .map(([key]) => key);
   if (suspicious.length > 0) throw new RealCredentialError(suspicious);
   return merged;

@@ -15,7 +15,6 @@ Copied (unchanged apart from a one-line origin comment):
 | `src/util/scrub.ts` | `src/memory/scrub.ts` |
 | `src/util/secret-screen.ts` | `src/sandbox/secret-screen.ts` |
 | `src/util/dependency-files.ts` | `src/sandbox/dependency-files.ts` |
-| `src/util/plane-env.ts` | `src/verify/env.ts` |
 | `src/verification/test-match.ts` | `src/verify/test-match.ts` |
 | `docker/egress/squid.conf` | `docker/egress/squid.conf` |
 
@@ -24,6 +23,7 @@ Adapted (the logic was carried into a smaller file):
 | File here | From |
 |---|---|
 | `src/util/exec.ts` | `src/util/exec.ts` |
+| `src/util/plane-env.ts` | `src/verify/env.ts` (stand-in values for secret-named variables are accepted) |
 | `src/git.ts` | `src/util/git.ts`, `src/prset/push.ts`, `src/sandbox/capture.ts` |
 | `src/patch.ts` | `src/sandbox/patch-validate.ts` |
 | `src/claude.ts` | `src/agents/docker-runner.ts` |

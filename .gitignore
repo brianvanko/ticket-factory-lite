@@ -5,3 +5,4 @@ artifacts/
 repositories.local.yaml
 profiles/local-*.yaml
 proposals/
+journeys/local-*/

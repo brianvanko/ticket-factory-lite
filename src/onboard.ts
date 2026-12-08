@@ -9,6 +9,7 @@ import { CODER_DENIED, CODER_TOOLS, extractJson, type AgentRunner } from './clau
 import { parseProfile, type Profile } from './config.js';
 import { slug } from './git.js';
 import { installSkills } from './skills.js';
+import { planeEnv } from './util/plane-env.js';
 import { scrub } from './util/scrub.js';
 import { HostBench } from './verification/bench.js';
 import { runJourneySet, startApp, type AppState, type JourneySetResult } from './verification/browser.js';
@@ -207,8 +208,23 @@ export async function agentProposal(agent: AgentRunner, root: string, dir: strin
     profile.start = a.start;
     profile.readiness = { url: a.readinessUrl, timeoutSeconds: 120 };
   } else if (a.start || a.readinessUrl) notes.push('The agent gave a start command or a readiness URL but not both, so neither was used.');
-  if (Object.keys(a.env).length) profile.env = a.env;
-  if (a.openapi) profile.api = { openapi: a.openapi };
+  // Each value is screened on its own, so one refused entry costs that entry and a note, not the whole proposal.
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(a.env)) {
+    try {
+      planeEnv({ [k]: v }, {});
+      env[k] = v;
+    } catch {
+      notes.push(`The agent proposed a value for ${k} that could be a real credential, so it was left out. If the application needs ${k}, give it a value that is plainly a stand-in (for example one containing "test").`);
+    }
+  }
+  if (Object.keys(env).length) profile.env = env;
+  // An OpenAPI document is a file in the repository. Anything else (a URL, a remark) is not used.
+  if (a.openapi) {
+    const rel = a.openapi.trim();
+    if (/^[A-Za-z0-9._\/-]+$/.test(rel) && !rel.startsWith('/') && !rel.split('/').includes('..') && existsSync(join(dir, rel))) profile.api = { openapi: rel };
+    else notes.push('The agent named an OpenAPI document that is not a file in the repository, so responses are not validated against one.');
+  }
   return { proposal: { profile, journeys, notes }, costUsd };
 }
 
