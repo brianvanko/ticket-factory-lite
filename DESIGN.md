@@ -120,7 +120,7 @@ Three planes, as in the reference, with three sets of credentials:
 | Plane | Code | Holds |
 |---|---|---|
 | Orchestrator | `src/factory.ts`, `src/git.ts`, `src/github.ts`, `src/sources/jira.ts` | GitHub token (short-lived, one repository), Jira token, model credential |
-| Agent | `src/claude.ts`, `src/sandbox.ts` | Model access only. In `docker` mode not even the key: a per-run proxy swaps it in. |
+| Agent | `src/claude.ts`, `src/sandbox.ts` | Model access only. In `docker` mode not even the key: a per-run proxy swaps it in (an Anthropic API key, or AWS credentials for Amazon Bedrock). |
 | Verification | `src/verification/*` | Nothing real. An allowlisted environment plus the profile's synthetic values (`planeEnv`). |
 
 Decisions that differ from the task description, and why:

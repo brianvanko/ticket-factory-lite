@@ -96,12 +96,17 @@ jobs:
           done
           claude --version
 
-      # Remove this step when the organization uses an Anthropic API key instead of Amazon Bedrock.
+      # Amazon Bedrock without a stored key: uncomment this step, add `id-token: write` to `permissions` above, and set
+      # the variables FACTORY_USE_BEDROCK=1, AWS_REGION and FACTORY_BEDROCK_ROLE_ARN. The role needs
+      # bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream on the models in use, and nothing else. The
+      # session must outlast the run, so its length is set here. (With a Bedrock API key instead, skip this step and
+      # set the secret AWS_BEARER_TOKEN_BEDROCK.)
       # - name: Model access through Amazon Bedrock (OIDC, no stored key)
       #   uses: aws-actions/configure-aws-credentials@v4
       #   with:
       #     role-to-assume: ${{ vars.FACTORY_BEDROCK_ROLE_ARN }}
       #     aws-region: ${{ vars.AWS_REGION }}
+      #     role-duration-seconds: 7200
 
       # Only when verification runs on the runner itself. In docker mode the browser is inside the verification image.
       - name: Install a headless browser (host verification only)
@@ -114,8 +119,18 @@ jobs:
           # Model access, one of:
           #   ANTHROPIC_API_KEY        works in both agent modes. In docker mode the agent container never holds it.
           #   CLAUDE_CODE_OAUTH_TOKEN  from `claude setup-token`. Host agent mode only.
+          #   Amazon Bedrock           FACTORY_USE_BEDROCK=1 and AWS_REGION, with the OIDC step above or a Bedrock API key.
+          #                            Works in both agent modes. In docker mode the AWS credentials stay in the proxy.
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_CODE_USE_BEDROCK: ${{ vars.FACTORY_USE_BEDROCK }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          # Which Bedrock model or inference profile each model name means, and (optional) the only ids the proxy forwards.
+          ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.FACTORY_BEDROCK_SONNET_MODEL }}
+          ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.FACTORY_BEDROCK_OPUS_MODEL }}
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.FACTORY_BEDROCK_HAIKU_MODEL }}
+          FACTORY_BEDROCK_MODELS: ${{ vars.FACTORY_BEDROCK_MODELS }}
           # Access to the target repository, one of:
           #   the organization's GitHub App: the factory mints a token for the one target repository and revokes it.
           #   FACTORY_GITHUB_TOKEN: a fine-grained token limited to the target repositories (Contents and Pull requests,

@@ -401,7 +401,7 @@ Set up once, in the factory repository:
 |---|---|---|
 | Variable | `FACTORY_GH_APP_ID` | The GitHub App's id |
 | Secret | `FACTORY_GH_APP_PRIVATE_KEY` | The App's private key (PEM) |
-| Secret | `ANTHROPIC_API_KEY` | A key from a workspace with a spend limit (or use Bedrock, below) |
+| Secret | `ANTHROPIC_API_KEY` | A key from a workspace with a spend limit (or use Amazon Bedrock, below) |
 | Variable | `JIRA_BASE_URL` | `https://<site>.atlassian.net` |
 | Secrets | `JIRA_EMAIL`, `JIRA_API_TOKEN` | The factory's Jira account |
 | Variable (optional) | `FACTORY_AGENT_MODE`, `FACTORY_VERIFY_MODE` | `docker` by default in the workflow |
@@ -413,9 +413,28 @@ with those two permissions, uses it for the fetch, the push and the PR, and revo
 target repository that lets the App create only `factory/**` branches, and keep branch protection and required checks
 on `main` and `develop`: the factory enforces the same rule, but the server is the one that counts.
 
-**Model access.** `ANTHROPIC_API_KEY` works in both modes. For Amazon Bedrock, uncomment the
-`aws-actions/configure-aws-credentials` step, set `CLAUDE_CODE_USE_BEDROCK=1` and `AWS_REGION`, and run the agent in
-`host` mode (see Limitations). Use only model access your organization has approved for proprietary code.
+**Model access.** `ANTHROPIC_API_KEY` works in both modes, and so does Amazon Bedrock (below). Use only model access
+your organization has approved for proprietary code.
+
+**Amazon Bedrock.** Set the variables `FACTORY_USE_BEDROCK=1` and `AWS_REGION`, then give the run AWS credentials in
+one of two ways:
+
+- **OIDC, no stored key (preferred).** Uncomment the `aws-actions/configure-aws-credentials` step in the workflow, add
+  `id-token: write` to its `permissions`, and set `FACTORY_BEDROCK_ROLE_ARN` to a role that trusts this repository. The
+  role needs `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on the models in use and nothing else.
+- **A Bedrock API key.** Set the secret `AWS_BEARER_TOKEN_BEDROCK`.
+
+| Variable (optional) | What it does |
+|---|---|
+| `FACTORY_BEDROCK_SONNET_MODEL`, `FACTORY_BEDROCK_OPUS_MODEL`, `FACTORY_BEDROCK_HAIKU_MODEL` | The Bedrock model id or inference profile that `sonnet`, `opus` and `haiku` mean (for example an `us.anthropic...` profile id or an application inference profile ARN). Without them Claude Code uses its own defaults, which your account may not have access to. |
+| `FACTORY_BEDROCK_MODELS` | A comma-separated list. When set, the proxy forwards requests for these ids only. List every id the three variables above name. |
+
+In `docker` agent mode the AWS credentials are given to the run's model proxy and to nothing else. The agent's
+container holds only a random token that this one proxy accepts; the proxy signs each request (AWS Signature Version 4,
+or the API key), forwards only model invocations to `bedrock-runtime.<region>.amazonaws.com`, and is removed when the
+run ends. An AWS profile or a single sign-on session cannot be used in this mode, because the proxy is a container:
+export values first (`aws configure export-credentials --format env`), or use `host` mode. Temporary credentials are
+not refreshed during a run, so they must outlast it.
 
 **Harness CI or another runner.** The CLI is the whole interface: a pipeline step that has Node 22, git, Docker and the
 Claude Code CLI runs `npm ci && npm run factory -- run --jira "$ISSUE_KEY"` with the same environment variables. It
@@ -430,7 +449,7 @@ optional output files. Pass untrusted values as environment variables, as the wo
 | A signed-in Claude Code session | Nothing to set. The CLI uses its own login. The factory never reads or stores that login. Check that your plan's terms and your organization allow it for this code. |
 | Anthropic API key | `ANTHROPIC_API_KEY` |
 | Claude Code OAuth token for CI | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) |
-| Amazon Bedrock | `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION`, and AWS credentials or `AWS_BEARER_TOKEN_BEDROCK` |
+| Amazon Bedrock | `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION`, and AWS credentials or `AWS_BEARER_TOKEN_BEDROCK`. In `host` mode a profile or single sign-on session works too. Pin models with `ANTHROPIC_DEFAULT_SONNET_MODEL` and its siblings. |
 
 | GitHub access | How |
 |---|---|
@@ -490,8 +509,11 @@ with a spend limit; never put production credentials in a profile's `env` or in 
 
 ## Limitations
 
-- `docker` agent mode supports an Anthropic API key only. Bedrock, Vertex and a signed-in session work in `host` mode.
-  A Bedrock-signing proxy exists in Ticket Factory and was not carried over.
+- `docker` agent mode supports an Anthropic API key and Amazon Bedrock. Vertex and a signed-in session work in `host`
+  mode only.
+- Amazon Bedrock in `docker` agent mode has had one real run end to end (temporary credentials, `us-east-1`, a pinned
+  inference profile). The GitHub Actions OIDC route and a Bedrock API key have not been run against AWS. The proxy
+  does not cap Bedrock spend: use the run's budget and an AWS budget.
 - In `host` verification mode hidden test files run with the network attached (the report says so), and the hidden
   cases are on the same disk as the agent.
 - One repository per task. No multi-repository coordination.

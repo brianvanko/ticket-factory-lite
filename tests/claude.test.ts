@@ -4,7 +4,8 @@ import http from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { agentEnv, buildClaudeArgs, CODER_DENIED, CODER_TOOLS, extractJson, HostClaude, modelAuthKind, parseStream, REVIEWER_DENIED, REVIEWER_TOOLS, toResult, type ClaudeRequest } from '../src/claude.js';
-import { agentContainerArgs } from '../src/sandbox.js';
+import { signRequest } from '../docker/proxy/sigv4.mjs';
+import { agentContainerArgs, dockerModelAccess } from '../src/sandbox.js';
 import { cleanupTemps, REPO_ROOT, tempDir } from './helpers.js';
 
 afterEach(cleanupTemps);
@@ -201,5 +202,97 @@ describe('model proxy', () => {
       proxy.kill();
       upstream.close();
     }
+  });
+});
+
+describe('Amazon Bedrock for an agent in a container', () => {
+  const creds = { AWS_ACCESS_KEY_ID: 'AKIDEXAMPLE', AWS_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY' };
+
+  it('chooses the model access from the environment, and says what is missing', () => {
+    expect(dockerModelAccess({ ANTHROPIC_API_KEY: 'k' })).toEqual({ kind: 'anthropic', apiKey: 'k' });
+    // Bedrock wins when it is switched on; an empty or false switch (an unset CI variable) does not count.
+    expect(dockerModelAccess({ ANTHROPIC_API_KEY: 'k', CLAUDE_CODE_USE_BEDROCK: '' }).kind).toBe('anthropic');
+    expect(dockerModelAccess({ ANTHROPIC_API_KEY: 'k', CLAUDE_CODE_USE_BEDROCK: '0' }).kind).toBe('anthropic');
+    expect(dockerModelAccess({ ANTHROPIC_API_KEY: 'k', CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-east-1', AWS_SESSION_TOKEN: 'st', ANTHROPIC_DEFAULT_SONNET_MODEL: 'us.anthropic.sonnet-v1:0', FACTORY_BEDROCK_MODELS: 'a, b', ...creds }))
+      .toEqual({ kind: 'bedrock', region: 'us-east-1', accessKeyId: creds.AWS_ACCESS_KEY_ID, secretAccessKey: creds.AWS_SECRET_ACCESS_KEY, sessionToken: 'st', models: ['a', 'b'], pins: { ANTHROPIC_DEFAULT_SONNET_MODEL: 'us.anthropic.sonnet-v1:0' } });
+    expect(dockerModelAccess({ CLAUDE_CODE_USE_BEDROCK: '1', AWS_DEFAULT_REGION: 'eu-west-1', AWS_BEARER_TOKEN_BEDROCK: 'bk', ...creds })).toEqual({ kind: 'bedrock', region: 'eu-west-1', bearer: 'bk', models: [], pins: {} });
+    expect(() => dockerModelAccess({ CLAUDE_CODE_USE_BEDROCK: '1', ...creds })).toThrow(/needs AWS_REGION/);
+    expect(() => dockerModelAccess({ CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-east-1; rm -rf /', ...creds })).toThrow(/needs AWS_REGION/);
+    expect(() => dockerModelAccess({ CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-east-1', AWS_PROFILE: 'work' })).toThrow(/profile or single sign-on session works in host mode only/);
+    expect(() => dockerModelAccess({})).toThrow(/ANTHROPIC_API_KEY, or Amazon Bedrock/);
+  });
+
+  it('gives the agent container the run token and the proxy address, and no AWS credential', () => {
+    const args = agentContainerArgs({ name: 'n', image: 'i', memory: '1g', workspace: '/w', readOnly: false, user: '1:1', modelNet: 'net', proxyUrl: 'http://proxy:8080', proxyHost: 'proxy', egressUrl: 'e', runToken: 'run-token', claudeArgs: [], bedrock: { region: 'us-east-1', pins: { ANTHROPIC_DEFAULT_SONNET_MODEL: 'us.anthropic.sonnet-v1:0' } } });
+    const env = Object.fromEntries(args.flatMap((a, i) => (args[i - 1] === '-e' ? [a.split(/=(.*)/s).slice(0, 2) as [string, string]] : [])));
+    expect(env).toMatchObject({ CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_SKIP_BEDROCK_AUTH: '1', ANTHROPIC_BEDROCK_BASE_URL: 'http://proxy:8080', AWS_REGION: 'us-east-1', AWS_BEARER_TOKEN_BEDROCK: 'run-token', ANTHROPIC_DEFAULT_SONNET_MODEL: 'us.anthropic.sonnet-v1:0' });
+    for (const k of ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL']) expect(env, k).not.toHaveProperty(k);
+  });
+
+  it('signs with the AWS test-suite vectors', () => {
+    const s = signRequest({ method: 'GET', host: 'example.amazonaws.com', path: '/', region: 'us-east-1', service: 'service', credentials: { accessKeyId: creds.AWS_ACCESS_KEY_ID, secretAccessKey: creds.AWS_SECRET_ACCESS_KEY }, headers: { 'X-Amz-Date': '20150830T123600Z' } });
+    expect(s.signature).toBe('5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31');
+    const p = signRequest({ method: 'POST', host: 'example.amazonaws.com', path: '/', region: 'us-east-1', service: 'service', credentials: { accessKeyId: creds.AWS_ACCESS_KEY_ID, secretAccessKey: creds.AWS_SECRET_ACCESS_KEY }, headers: { 'X-Amz-Date': '20150830T123600Z', 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'Param1=value1' });
+    expect(p.signature).toBe('ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a');
+  });
+
+  async function withProxy(extra: Record<string, string>, fn: (call: (path: string, token: string, method?: string) => Promise<Response>, seen: { url?: string; headers: http.IncomingHttpHeaders; body: string }[]) => Promise<void>): Promise<void> {
+    const seen: { url?: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
+    const upstream = http.createServer((q, res) => {
+      let body = '';
+      q.on('data', (c) => (body += c));
+      q.on('end', () => {
+        seen.push({ url: q.url, headers: q.headers, body });
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+      });
+    }).listen(0);
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const proxy = spawn(process.execPath, [join(REPO_ROOT, 'docker/proxy/proxy.mjs')], { env: { PATH: process.env.PATH, PROVIDER: 'bedrock', BEDROCK_REGION: 'us-east-1', RUN_TOKEN: TOKEN, UPSTREAM_PROTOCOL: 'http', MODEL_API_HOST: '127.0.0.1', UPSTREAM_PORT: String((upstream.address() as { port: number }).port), PORT: String(port), ...extra }, stdio: 'pipe' });
+    try {
+      await new Promise((res) => proxy.stdout.once('data', res));
+      await fn((path, token, method = 'POST') => fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-amzn-bedrock-accept': 'application/json', 'x-leak': 'no' }, body: method === 'POST' ? '{"max_tokens":1}' : undefined }), seen);
+    } finally {
+      proxy.kill();
+      upstream.close();
+    }
+  }
+  const TOKEN = 'run-token-0123456789abcdefghij';
+  const MODEL = 'us.anthropic.sonnet-v1:0';
+
+  it('the proxy signs each invocation with the AWS credentials it holds and forwards nothing else', async () => {
+    await withProxy({ ...creds, AWS_SESSION_TOKEN: 'session-token', BEDROCK_MODELS: MODEL }, async (call, seen) => {
+      expect((await call(`/model/${encodeURIComponent(MODEL)}/invoke-with-response-stream`, TOKEN)).status).toBe(200);
+      const got = seen[0]!;
+      expect(got.url).toBe('/model/us.anthropic.sonnet-v1%3A0/invoke-with-response-stream');
+      expect(got.body).toBe('{"max_tokens":1}');
+      // The run token and stray headers are gone; the signature is the one AWS would compute for exactly this request.
+      expect(got.headers['x-leak']).toBeUndefined();
+      expect(String(got.headers.authorization)).not.toContain(TOKEN);
+      expect(got.headers['x-amz-security-token']).toBe('session-token');
+      const signed = /SignedHeaders=([^,]+)/.exec(String(got.headers.authorization))![1]!.split(';');
+      const again = signRequest({ method: 'POST', host: '127.0.0.1', path: got.url!, region: 'us-east-1', service: 'bedrock', body: got.body, credentials: { accessKeyId: creds.AWS_ACCESS_KEY_ID, secretAccessKey: creds.AWS_SECRET_ACCESS_KEY, sessionToken: 'session-token' }, headers: Object.fromEntries(signed.filter((h) => h !== 'host' && h !== 'x-amz-security-token').map((h) => [h, String(got.headers[h])])) });
+      expect(signed).toEqual(['accept', 'content-type', 'host', 'x-amz-date', 'x-amz-security-token', 'x-amzn-bedrock-accept']);
+      expect(got.headers.authorization).toBe(again.headers.authorization);
+
+      expect((await call(`/model/${encodeURIComponent(MODEL)}/invoke`, 'wrong-token')).status).toBe(401);
+      expect((await call(`/model/${encodeURIComponent(MODEL)}/invoke`, creds.AWS_SECRET_ACCESS_KEY)).status).toBe(401);
+      expect((await call('/model/anthropic.some-other-model/invoke', TOKEN)).status).toBe(403);
+      expect((await call('/guardrail/x/apply', TOKEN)).status).toBe(403);
+      expect((await call('/foundation-models', TOKEN, 'GET')).status).toBe(403);
+      // Claude Code asks for inference profiles at start: answered here, never forwarded.
+      const profiles = await call('/inference-profiles', TOKEN, 'GET');
+      expect(await profiles.json()).toEqual({ inferenceProfileSummaries: [] });
+      expect(seen.length).toBe(1);
+      expect(await (await call('/x', 'wrong-token')).text()).not.toContain(creds.AWS_SECRET_ACCESS_KEY);
+    });
+  });
+
+  it('the proxy can use a Bedrock API key instead, and refuses to start without a credential', async () => {
+    await withProxy({ AWS_BEARER_TOKEN_BEDROCK: 'bedrock-api-key' }, async (call, seen) => {
+      expect((await call('/model/any.model/invoke', TOKEN)).status).toBe(200);
+      expect(seen[0]!.headers.authorization).toBe('Bearer bedrock-api-key');
+    });
+    const bad = spawn(process.execPath, [join(REPO_ROOT, 'docker/proxy/proxy.mjs')], { env: { PATH: process.env.PATH, PROVIDER: 'bedrock', BEDROCK_REGION: 'us-east-1', RUN_TOKEN: TOKEN }, stdio: 'pipe' });
+    expect(await new Promise((res) => bad.on('exit', res))).toBe(2);
   });
 });

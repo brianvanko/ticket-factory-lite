@@ -129,7 +129,7 @@ const reach = (url, opts) => fetch(url, { signal: AbortSignal.timeout(4000), ...
     mkdirSync(workspace);
     writeFileSync(join(workspace, 'app.txt'), 'broken\n');
     const logFile = join(tempDir(), 'agent.jsonl');
-    sandbox = new DockerClaude({ root: REPO_ROOT, runId: 'test1', image, memory: '512m', apiKey: 'sk-ant-real-key-that-must-stay-in-the-proxy' });
+    sandbox = new DockerClaude({ root: REPO_ROOT, runId: 'test1', image, memory: '512m', model: { kind: 'anthropic', apiKey: 'sk-ant-real-key-that-must-stay-in-the-proxy' } });
     process.env.FACTORY_GITHUB_TOKEN = 'ghp_must_not_leak_0123456789abcdefghij';
     process.env.JIRA_API_TOKEN = 'jira_must_not_leak';
     let r;

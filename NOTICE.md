@@ -17,6 +17,7 @@ Copied (unchanged apart from a one-line origin comment):
 | `src/util/dependency-files.ts` | `src/sandbox/dependency-files.ts` |
 | `src/verification/test-match.ts` | `src/verify/test-match.ts` |
 | `docker/egress/squid.conf` | `docker/egress/squid.conf` |
+| `docker/proxy/sigv4.mjs`, `docker/proxy/sigv4.d.mts` | `docker/model-proxy/sigv4.mjs`, `docker/model-proxy/sigv4.d.mts` |
 
 Adapted (the logic was carried into a smaller file):
 

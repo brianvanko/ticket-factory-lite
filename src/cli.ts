@@ -10,7 +10,7 @@ import { gitAuth, gitEnv, newRunId, type GitAuth } from './git.js';
 import { GitHub, githubCredential, type GithubCredential } from './github.js';
 import { agentProposal, inspectRepository, proveProposal, renderProof, renderCoverage, coverageMap, renderProposal, writeProposal, type Proof, type SurfaceItem } from './onboard.js';
 import type { Journey } from './verification/journeys.js';
-import { DockerClaude } from './sandbox.js';
+import { DockerClaude, dockerModelAccess } from './sandbox.js';
 import { JIRA_KEY, jiraClientFromEnv, jiraReporter, mockIssue, normalizeIssue, type Reporter } from './sources/jira.js';
 import { manualTask } from './sources/manual.js';
 import { run } from './util/exec.js';
@@ -143,8 +143,7 @@ async function cmdRun(argv: string[]): Promise<number> {
     if (!dryRun) {
       if (registry.verification.mode === 'docker') await ensureImage(loadProfile(config, repo).image ?? registry.verification.image, config.root, 'verify', log);
       if (registry.agent.mode === 'docker') {
-        if (!process.env.ANTHROPIC_API_KEY) throw new ConfigError('agent.mode docker needs ANTHROPIC_API_KEY: the key is given to a per-run proxy and never to the agent container. Bedrock and a local session work in host mode only.');
-        dockerAgent = new DockerClaude({ root: config.root, runId, image: registry.agent.image, memory: registry.agent.memory, apiKey: process.env.ANTHROPIC_API_KEY });
+        dockerAgent = new DockerClaude({ root: config.root, runId, image: registry.agent.image, memory: registry.agent.memory, model: dockerModelAccess() });
         agent = dockerAgent;
       } else agent = new HostClaude();
     }
