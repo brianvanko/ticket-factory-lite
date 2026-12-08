@@ -419,9 +419,16 @@ your organization has approved for proprietary code.
 **Amazon Bedrock.** Set the variables `FACTORY_USE_BEDROCK=1` and `AWS_REGION`, then give the run AWS credentials in
 one of two ways:
 
-- **OIDC, no stored key (preferred).** Uncomment the `aws-actions/configure-aws-credentials` step in the workflow, add
-  `id-token: write` to its `permissions`, and set `FACTORY_BEDROCK_ROLE_ARN` to a role that trusts this repository. The
-  role needs `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on the models in use and nothing else.
+- **OIDC, no stored key (preferred).** Set the variable `FACTORY_BEDROCK_OIDC=1` and the secret
+  `FACTORY_BEDROCK_ROLE_ARN` (a secret only so the account id stays out of the log). In AWS, add
+  `token.actions.githubusercontent.com` as an identity provider and create a role whose trust policy names this
+  repository and branch exactly, whose only permissions are `bedrock:InvokeModel` and
+  `bedrock:InvokeModelWithResponseStream` on the models in use, and whose maximum session is at least two hours.
+  The subject GitHub presents is `repo:<owner>/<factory-repo>:ref:refs/heads/main`, or a newer form that also carries
+  permanent ids: `repo:<owner>@<owner id>/<factory-repo>@<repository id>:ref:refs/heads/main`. If AWS answers "Not
+  authorized to perform sts:AssumeRoleWithWebIdentity", read the subject it was given from the CloudTrail event of
+  that name and put that exact value in the trust policy. The workflow exchanges GitHub's identity token for temporary credentials and gives them to the
+  factory step only.
 - **A Bedrock API key.** Set the secret `AWS_BEARER_TOKEN_BEDROCK`.
 
 | Variable (optional) | What it does |
@@ -511,9 +518,9 @@ with a spend limit; never put production credentials in a profile's `env` or in 
 
 - `docker` agent mode supports an Anthropic API key and Amazon Bedrock. Vertex and a signed-in session work in `host`
   mode only.
-- Amazon Bedrock in `docker` agent mode has had one real run end to end (temporary credentials, `us-east-1`, a pinned
-  inference profile). The GitHub Actions OIDC route and a Bedrock API key have not been run against AWS. The proxy
-  does not cap Bedrock spend: use the run's budget and an AWS budget.
+- Amazon Bedrock in `docker` agent mode has run for real end to end, locally and in GitHub Actions through OIDC
+  (`us-east-1`, pinned inference profiles). A Bedrock API key has not been run against AWS. The proxy does not cap
+  Bedrock spend: use the run's budget and an AWS budget.
 - In `host` verification mode hidden test files run with the network attached (the report says so), and the hidden
   cases are on the same disk as the agent.
 - One repository per task. No multi-repository coordination.

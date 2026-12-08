@@ -7,7 +7,7 @@
 # Rules this file keeps (tests/workflow.test.ts checks them):
 #   - No `${{ }}` expression appears inside a `run:` script. Every input reaches a script through `env:`, as data.
 #   - The ticket's text is never an input. Jira Automation sends the key; the factory reads the ticket from Jira itself.
-#   - The job has no write permission of its own. Access to target repositories comes from a GitHub App token that the
+#   - The job has no write permission to any repository. Access to target repositories comes from a GitHub App token that the
 #     factory mints for exactly one repository and revokes when it ends.
 #   - The agent and the verification commands run in containers that hold none of the secrets below.
 name: factory
@@ -40,6 +40,9 @@ on:
 
 permissions:
   contents: read
+  # Lets a run ask GitHub for an identity token, which AWS exchanges for temporary Bedrock credentials. It grants no
+  # access to this or any repository.
+  id-token: write
 
 # One active run per Jira ticket. A second trigger for the same ticket waits; it then finds the open PR and stops.
 # Manual tasks never wait for each other.
@@ -96,17 +99,23 @@ jobs:
           done
           claude --version
 
-      # Amazon Bedrock without a stored key: uncomment this step, add `id-token: write` to `permissions` above, and set
-      # the variables FACTORY_USE_BEDROCK=1, AWS_REGION and FACTORY_BEDROCK_ROLE_ARN. The role needs
-      # bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream on the models in use, and nothing else. The
-      # session must outlast the run, so its length is set here. (With a Bedrock API key instead, skip this step and
-      # set the secret AWS_BEARER_TOKEN_BEDROCK.)
-      # - name: Model access through Amazon Bedrock (OIDC, no stored key)
-      #   uses: aws-actions/configure-aws-credentials@v4
-      #   with:
-      #     role-to-assume: ${{ vars.FACTORY_BEDROCK_ROLE_ARN }}
-      #     aws-region: ${{ vars.AWS_REGION }}
-      #     role-duration-seconds: 7200
+      # Amazon Bedrock without a stored key. Runs only when the variable FACTORY_BEDROCK_OIDC is 1; it also needs
+      # FACTORY_USE_BEDROCK=1, AWS_REGION and the secret FACTORY_BEDROCK_ROLE_ARN (a secret only so that the account id
+      # stays out of the log). The role trusts this repository and may invoke the models in use, nothing else. The
+      # session must outlast the run, so its length is set here; the role's maximum must allow it.
+      # The credentials are step outputs, not job-wide variables: only the factory step receives them.
+      # (With a Bedrock API key instead, leave this off and set the secret AWS_BEARER_TOKEN_BEDROCK.)
+      - name: Model access through Amazon Bedrock (OIDC, no stored key)
+        id: aws
+        if: vars.FACTORY_BEDROCK_OIDC == '1'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.FACTORY_BEDROCK_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+          output-credentials: true
+          output-env-credentials: false
 
       # Only when verification runs on the runner itself. In docker mode the browser is inside the verification image.
       - name: Install a headless browser (host verification only)
@@ -126,6 +135,10 @@ jobs:
           CLAUDE_CODE_USE_BEDROCK: ${{ vars.FACTORY_USE_BEDROCK }}
           AWS_REGION: ${{ vars.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          # Temporary credentials from the OIDC step, when it ran. Empty otherwise.
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
           # Which Bedrock model or inference profile each model name means, and (optional) the only ids the proxy forwards.
           ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.FACTORY_BEDROCK_SONNET_MODEL }}
           ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.FACTORY_BEDROCK_OPUS_MODEL }}

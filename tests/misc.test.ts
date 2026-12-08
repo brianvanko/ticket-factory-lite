@@ -141,14 +141,20 @@ describe('the GitHub Actions workflow', () => {
     expect(wf.jobs.run['runs-on']).toBe('ubuntu-latest');
     expect(wf.concurrency.group).toContain('client_payload.issue_key');
     expect(wf.concurrency['cancel-in-progress']).toBe(false);
-    expect(wf.permissions).toEqual({ contents: 'read' });
+    // id-token lets the run prove who it is to AWS; it is not access to any repository.
+    expect(wf.permissions).toEqual({ contents: 'read', 'id-token': 'write' });
   });
 
   it('uploads artifacts on success and on failure, and gives secrets only to the step that runs the factory', () => {
     const upload = steps.find((s) => s.uses?.startsWith('actions/upload-artifact'))!;
     expect(upload.if).toBe('always()');
     const withSecrets = steps.filter((s) => JSON.stringify(s.env ?? {}).includes('secrets.'));
+    // The AWS step is given the name of a role, not a credential. The credentials it returns go to the factory step only.
     expect(withSecrets.map((s) => s.name)).toEqual(['Run the factory']);
+    const aws = steps.find((s) => s.uses?.startsWith('aws-actions/configure-aws-credentials'))!;
+    expect(aws.if).toBe("vars.FACTORY_BEDROCK_OIDC == '1'");
+    expect(aws.with).toMatchObject({ 'output-credentials': true, 'output-env-credentials': false, 'mask-aws-account-id': true });
+    expect(JSON.stringify(aws.with)).toContain('secrets.FACTORY_BEDROCK_ROLE_ARN');
     expect(text).not.toMatch(/secrets\.GITHUB_TOKEN|persist-credentials: true/);
   });
 
