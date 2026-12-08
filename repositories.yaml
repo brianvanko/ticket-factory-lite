@@ -22,7 +22,7 @@ jira:
   # customFields: { customfield_10060: Environment }
   maxComments: 10
   report:
-    enabled: false
+    enabled: true     # comment on the ticket when a run starts and when it ends
     # Transition names as they appear on your board. Leave one out to keep the status as it is.
     # transitions: { started: In Progress, succeeded: In Review }
 
@@ -49,5 +49,6 @@ repositories:
   # A real, public repository, used to show a run in GitHub Actions. Its default branch is master, so that is authorized here.
   founder-os:
     repository: brianvanko/founder-os
+    jiraProjects: [FOS]
     profile: founder-os
     allowedBaseBranches: [master]
