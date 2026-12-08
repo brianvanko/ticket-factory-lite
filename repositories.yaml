@@ -45,3 +45,9 @@ repositories:
     jiraProjects: [PAY]
     profile: node
     allowedBaseBranches: [main, develop, "release/*"]
+
+  # A real, public repository, used to show a run in GitHub Actions. Its default branch is master, so that is authorized here.
+  founder-os:
+    repository: brianvanko/founder-os
+    profile: founder-os
+    allowedBaseBranches: [master]

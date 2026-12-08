@@ -1,0 +1,16 @@
+{
+  "name": "a visitor sees the sign-in page",
+  "steps": [
+    {
+      "open": "/login",
+      "expect": {
+        "visible": [
+          "Welcome Back",
+          "Sign in to your account",
+          "Sign In"
+        ],
+        "status": 200
+      }
+    }
+  ]
+}
