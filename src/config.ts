@@ -229,7 +229,7 @@ export function resolveRepository(registry: Registry, task: Pick<Task, 'id' | 'p
   const labels = [...new Set(task.labelHints ?? [])];
   if (labels.length > 1) throw new ConfigError(`the ticket's labels name more than one repository (${labels.join(', ')}). One run works on one repository: keep one label.`);
   if (labels.length === 1) {
-    // People type labels by hand: founder_os and Founder-OS both mean the entry founder-os.
+    // People type labels by hand: web_app and Web-App both mean the entry web-app.
     const plain = (s: string): string => s.toLowerCase().replace(/_/g, '-');
     const close = entries.filter((e) => plain(e.key) === plain(labels[0]!));
     return { repo: close.length === 1 ? close[0]! : byName(labels[0]!, `the ticket's label`), via: 'jira-label' };
