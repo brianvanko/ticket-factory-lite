@@ -77,7 +77,7 @@ fixed and covered by a test: with a wrong token Jira Cloud answers 404, not 401,
 |---|---|---|
 | `tests/prbody.test.ts` | 13 | The diagram cleaner (inert flowcharts only), the fallback diagram, UI detection, the new PR layout, screenshots on a separate evidence branch pushed to a real local repository, the no-screenshot notice, local-only |
 | `tests/author.test.ts` | 10 | The planner (read-only, guides round 0, shown in the PR, failure costs a note); the acceptance author (kept only if it fails on the base, test configuration and non-test files ignored, pytest load errors dropped, credentials dropped, never visible to the coder, titles but not code in repair feedback, blocks the PR when never satisfied, switch-off) |
-| `tests/onboard-agent.test.ts` | 5 | The onboarding agent's answer turned into a profile and journeys; proof on the base (failing command made optional, failing journey left out, application that does not start) |
+| `tests/onboard-agent.test.ts` | 7 | The onboarding agent's answer turned into a profile and journeys; proof on the base (failing command made optional, failing journey left out and kept on record, application that does not start); the coverage map (decided from journey paths, route parameters, gaps first) |
 
 Real runs:
 

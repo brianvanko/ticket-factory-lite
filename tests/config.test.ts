@@ -114,6 +114,9 @@ describe('profiles', () => {
     expect(() => new HostBench('/tmp', { NEXTAUTH_SECRET: 'synthetic-test-secret-0123456789abcdef', DATABASE_URL: 'postgresql://app:app@localhost:5432/app', NEXTAUTH_URL: 'http://localhost:3000', JWT_SECRET: 'dummy' })).not.toThrow();
     expect(() => new HostBench('/tmp', { NEXTAUTH_SECRET: 'k3J9xQ2mZ8vB1nR5tY7uW0pL4sD6fG' })).toThrow(RealCredentialError);
     expect(() => new HostBench('/tmp', { STRIPE_SECRET_KEY: 'sk_live_abcdefghijklmnop1234' })).toThrow(RealCredentialError);
+    // A database address that points at a service the factory starts is a stand-in; the same address on a real host is not.
+    expect(() => new HostBench('/tmp', { DATABASE_URL: 'postgresql://test:test-password@${POSTGRES_HOST}:${POSTGRES_PORT}/app_test' })).not.toThrow();
+    expect(() => new HostBench('/tmp', { DATABASE_URL: 'postgresql://app:Xk29fjq8Lz@db.prod.internal:5432/app' })).toThrow(RealCredentialError);
     expect(() => new HostBench('/tmp', { DATABASE_URL: 'postgresql://app:hunter2secret@db.internal.example-corp.com:5432/app' })).toThrow(RealCredentialError);
     // The words people use for throwaway credentials are stand-ins too (seen from a real onboarding run).
     expect(() => new HostBench('/tmp', { MYSQL_ROOT_PASSWORD: 'root_password', MYSQL_ALLOW_EMPTY_PASSWORD: 'yes', POSTGRES_PASSWORD: 'postgres', DB_PASSWORD: 'password123' })).not.toThrow();

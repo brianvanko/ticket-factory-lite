@@ -13,7 +13,7 @@ import { planeEnv } from './util/plane-env.js';
 import { scrub } from './util/scrub.js';
 import { HostBench } from './verification/bench.js';
 import { runJourneySet, startApp, type AppState, type JourneySetResult } from './verification/browser.js';
-import { JourneySchema, type Journey } from './verification/journeys.js';
+import { JourneySchema, type Journey, type JourneyResult } from './verification/journeys.js';
 import { runSetup, runVerification, type Check } from './verification/runner.js';
 
 export interface Proposal {
@@ -160,7 +160,8 @@ const AgentProposalSchema = z.object({
   env: z.record(z.string()).default({}),
   services: z.record(z.object({ image: z.string(), port: z.number().int(), env: z.record(z.string()).default({}), readyCommand: z.string().optional() })).default({}),
   openapi: z.string().optional(),
-  journeys: z.array(z.unknown()).max(12).default([]),
+  journeys: z.array(z.unknown()).max(40).default([]),
+  surface: z.array(z.object({ path: z.string().min(1).max(200), kind: z.enum(['page', 'api', 'other']).default('page'), reason: z.string().max(400).optional() })).max(400).default([]),
   notes: z.array(z.string()).max(30).default([]),
 });
 
@@ -177,14 +178,85 @@ const ONBOARD_JSON_SCHEMA = {
     services: { type: 'object', additionalProperties: { type: 'object', required: ['image', 'port'], properties: { image: { type: 'string' }, port: { type: 'integer' }, env: { type: 'object', additionalProperties: { type: 'string' } }, readyCommand: { type: 'string' } } } },
     openapi: { type: 'string' },
     journeys: { type: 'array', items: { type: 'object' } },
+    surface: { type: 'array', items: { type: 'object', required: ['path'], properties: { path: { type: 'string' }, kind: { type: 'string', enum: ['page', 'api', 'other'] }, reason: { type: 'string' } } } },
     notes: { type: 'array', items: { type: 'string' } },
   },
 } as const;
 
+/** One thing a user or a client can reach: a page, an endpoint, a command. Listed by the agent; never trusted as covered. */
+export interface SurfaceItem {
+  path: string;
+  kind: 'page' | 'api' | 'other';
+  /** The agent's own words for why no journey reaches it. */
+  reason?: string;
+}
+
 export interface AgentProposal {
   profile: Record<string, unknown>;
   journeys: Journey[];
+  surface: SurfaceItem[];
   notes: string[];
+}
+
+export interface CoverageRow extends SurfaceItem {
+  /** covered: a journey that passes today reaches it. failing: one reaches it but does not pass today. proposed: one reaches it and nothing was run. */
+  status: 'covered' | 'failing' | 'proposed' | 'not_covered';
+  journeys: string[];
+}
+
+/** The paths a journey opens or requests, without query strings. Clicks are not followed: only what is written counts. */
+const journeyPaths = (j: Journey): string[] => j.steps.flatMap((s) => ('open' in s ? [s.open] : 'path' in s ? [s.path] : [])).map((p) => p.split(/[?#]/)[0]!.replace(/(.)\/+$/, '$1'));
+
+/** A route as written in code (`/goals/[id]`, `/users/:id`, `/files/{name}`, `/docs/[...slug]`) as a pattern for real paths. */
+function routePattern(route: string): RegExp {
+  const clean = route.split(/[?#]/)[0]!.replace(/(.)\/+$/, '$1');
+  const body = clean.split('/').map((seg) => (/^\[\[?\.\.\..+\]$/.test(seg) || seg === '*' ? '.+' : /^(\[.+\]|:.+|\{.+\})$/.test(seg) ? '[^/]+' : seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('/');
+  return new RegExp(`^${body}$`);
+}
+
+/**
+ * What the journeys reach, worked out by the factory from the journeys themselves. The agent supplies the list of
+ * places; whether one is covered is decided here, by which journeys name it and whether they passed on the base commit.
+ */
+export function coverageMap(surface: SurfaceItem[], kept: Journey[], dropped: { journey: Journey; why: string }[], proved: boolean): CoverageRow[] {
+  const seen = new Set<string>();
+  const rows: CoverageRow[] = [];
+  for (const item of surface) {
+    const key = `${item.kind} ${item.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const pattern = routePattern(item.path);
+    const reaches = (j: Journey): boolean => journeyPaths(j).some((p) => pattern.test(p));
+    const passing = kept.filter(reaches);
+    const failing = dropped.filter((d) => reaches(d.journey));
+    if (passing.length) rows.push({ ...item, reason: undefined, status: proved ? 'covered' : 'proposed', journeys: passing.map((j) => j.name) });
+    else if (failing.length) rows.push({ ...item, status: 'failing', journeys: failing.map((d) => d.journey.name), reason: failing[0]!.why });
+    else rows.push({ ...item, status: 'not_covered', journeys: [], reason: item.reason ?? 'the agent gave no reason' });
+  }
+  return rows;
+}
+
+/** The coverage map as a section a person can read: the count first, then what is not covered and why. */
+export function renderCoverage(rows: CoverageRow[]): string {
+  if (rows.length === 0) return ['## Coverage', '', 'The agent did not list what the application exposes, so what the journeys leave out is not known.', ''].join('\n');
+  const count = (s: CoverageRow['status']): number => rows.filter((r) => r.status === s).length;
+  const cell = (t: string): string => t.replace(/\|/g, '\\|').replace(/\s+/g, ' ').slice(0, 220);
+  const word: Record<CoverageRow['status'], string> = { covered: 'covered', failing: 'journey does not pass today', proposed: 'journey proposed, not run', not_covered: 'NOT covered' };
+  const order: CoverageRow['status'][] = ['not_covered', 'failing', 'proposed', 'covered'];
+  const sorted = [...rows].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status));
+  const done = count('covered');
+  return [
+    '## Coverage',
+    '',
+    `**${done} of ${rows.length} places are covered by a journey that passes today.** ${count('failing')} have a journey that does not pass today, ${count('proposed')} have a journey that was not run, and ${count('not_covered')} have none.`,
+    '',
+    'The agent listed the places; the factory decided which are covered, from the paths each journey opens or requests. A place reached only by clicking is not counted. A journey that opens a protected page and is sent to sign-in covers the guard, not the page: read the journey before relying on it.',
+    '',
+    '| Place | Kind | Status | Journey or reason |',
+    '|---|---|---|---|',
+    ...sorted.map((r) => `| \`${cell(r.path)}\` | ${r.kind} | ${word[r.status]} | ${cell(r.status === 'covered' || r.status === 'proposed' ? r.journeys.join('; ') : `${r.journeys.length ? `${r.journeys.join('; ')}: ` : ''}${r.reason ?? ''}`)} |`),
+    '',
+  ].join('\n');
 }
 
 /** Runs the onboarding agent in a throwaway copy and returns its proposal in the factory's own shapes, or why there is none. */
@@ -248,7 +320,8 @@ export async function agentProposal(agent: AgentRunner, root: string, dir: strin
     if (/^[A-Za-z0-9._\/-]+$/.test(rel) && !rel.startsWith('/') && !rel.split('/').includes('..') && existsSync(join(dir, rel))) profile.api = { openapi: rel };
     else notes.push('The agent named an OpenAPI document that is not a file in the repository, so responses are not validated against one.');
   }
-  return { proposal: { profile, journeys, notes }, costUsd };
+  const surface: SurfaceItem[] = a.surface.map((s) => ({ path: scrub(s.path.trim()), kind: s.kind, ...(s.reason ? { reason: scrub(s.reason.replace(/\s+/g, ' ').trim()) } : {}) }));
+  return { proposal: { profile, journeys, surface, notes }, costUsd };
 }
 
 export interface Proof {
@@ -259,6 +332,8 @@ export interface Proof {
   journeys?: JourneySetResult;
   /** The proposal after proof: failing commands marked optional, failing journeys left out. */
   proved: { profile: Record<string, unknown>; journeys: Journey[] };
+  /** Journeys that were proposed and are not kept, with the reason. Kept on record, never run by the factory. */
+  dropped: { journey: Journey; why: string }[];
   notes: string[];
 }
 
@@ -275,12 +350,16 @@ export async function proveProposal(rawProfile: Record<string, unknown>, journey
   let app: AppState | undefined;
   let set: JourneySetResult | undefined;
   let keptJourneys: Journey[] = [];
+  let dropped: { journey: Journey; why: string }[] = [];
+  const dropAll = (why: string): void => void (dropped = journeys.map((journey) => ({ journey, why })));
   let checks: Check[] = [];
   const setup = await runSetup(bench, profile, ctx);
   try {
     if (setup.some((c) => c.status !== 'passed')) {
-      notes.push('Setup does not pass on the base commit, so nothing after it could be tried. Fix the setup commands first.');
-      return { profile, setup, checks, proved: { profile: proved, journeys: [] }, notes };
+      const first = setup.find((c) => c.status !== 'passed');
+      notes.push(`Setup does not pass on the base commit, so nothing after it could be tried. Fix the setup commands first.${first ? ` \`${first.command.slice(0, 80)}\`: ${first.status.replace(/_/g, ' ')}${first.note ? ` (${first.note})` : ''}${first.tail ? `. Last output: ${scrub(first.tail.trim().split('\n').slice(-2).join(' ')).slice(0, 300)}` : ''}` : ''}`);
+      dropAll('setup does not pass on the base commit');
+      return { profile, setup, checks, proved: { profile: proved, journeys: [] }, dropped, notes };
     }
     checks = await runVerification(bench, profile, ctx);
     const raw = (rawProfile.verification as unknown[] | undefined) ?? [];
@@ -296,22 +375,30 @@ export async function proveProposal(rawProfile: Record<string, unknown>, journey
         notes.push(`The application did not become ready on the base commit (${app.detail}). The start command and the journeys are left out.`);
         delete proved.start;
         delete proved.readiness;
+        dropAll('the application did not start on the base commit');
       } else if (journeys.length > 0) {
         const cases = join(artifacts, 'proof', 'journeys-tried');
         mkdirSync(cases, { recursive: true });
         journeys.forEach((j, i) => writeFileSync(join(cases, journeyFileName(j, i)), `${JSON.stringify(j, null, 2)}\n`));
         set = await runJourneySet(bench, profile, app, cases, { artifacts, capturesRel: 'proof/blackbox', signal });
-        if (set.status === 'could_not_run') notes.push(`The journeys could not run (${set.detail}), so none is proposed.`);
-        else {
-          keptJourneys = journeys.filter((_j, i) => set!.results.find((r) => r.file === journeyFileName(journeys[i]!, i))?.passed);
+        if (set.status === 'could_not_run') {
+          notes.push(`The journeys could not run (${set.detail}), so none is proposed.`);
+          dropAll(`the journeys could not run (${set.detail})`);
+        } else {
+          const resultOf = (i: number): JourneyResult | undefined => set!.results.find((r) => r.file === journeyFileName(journeys[i]!, i));
+          keptJourneys = journeys.filter((_j, i) => resultOf(i)?.passed);
+          dropped = journeys.flatMap((journey, i) => (resultOf(i)?.passed ? [] : [{ journey, why: `does not pass on the base commit: ${scrub((resultOf(i)?.failures ?? ['no result']).slice(0, 2).join('; ')).slice(0, 300)}` }]));
           for (const r of set.results.filter((x) => !x.passed)) notes.push(`Journey "${r.name}" does not pass on the base commit (${r.failures.slice(0, 2).join('; ')}), so it is left out. A standing journey must pass on today's code.`);
         }
       }
-    } else if (journeys.length > 0) notes.push('Journeys were proposed without a start command, so they could not be tried and are left out.');
+    } else if (journeys.length > 0) {
+      notes.push('Journeys were proposed without a start command, so they could not be tried and are left out.');
+      dropAll('there is no start command, so it could not be tried');
+    }
   } finally {
     await bench.stop();
   }
-  return { profile, setup, checks, app, journeys: set, proved: { profile: proved, journeys: keptJourneys }, notes };
+  return { profile, setup, checks, app, journeys: set, proved: { profile: proved, journeys: keptJourneys }, dropped, notes };
 }
 
 export const journeyFileName = (j: Journey, i: number): string => `${String(i + 1).padStart(3, '0')}-${slug(j.name, 40)}.json`;
@@ -335,7 +422,7 @@ export function renderProof(p: Proof): string {
 }
 
 /** Writes a proposal as files a person can review and copy into `profiles/` and `journeys/<key>/`. */
-export function writeProposal(outDir: string, repository: string, profile: Record<string, unknown>, journeys: Journey[], notes: string[], proof?: Proof): string[] {
+export function writeProposal(outDir: string, repository: string, profile: Record<string, unknown>, journeys: Journey[], notes: string[], proof?: Proof, surface?: SurfaceItem[]): string[] {
   mkdirSync(join(outDir, 'journeys'), { recursive: true });
   const files = ['PROPOSAL.md', 'profile.yaml'];
   writeFileSync(join(outDir, 'profile.yaml'), `# PROPOSED verification profile for ${repository}. Review before use.\n${stringify(profile)}`);
@@ -343,6 +430,19 @@ export function writeProposal(outDir: string, repository: string, profile: Recor
     writeFileSync(join(outDir, 'journeys', journeyFileName(j, i)), `${JSON.stringify(j, null, 2)}\n`);
     files.push(join('journeys', journeyFileName(j, i)));
   });
+  // Journeys that do not pass today stay on record beside the proposal, in a folder the factory never runs, so a known
+  // gap is not lost: when the environment can support one (a database, a test user), a person moves it across.
+  const dropped = proof?.dropped ?? [];
+  if (dropped.length) mkdirSync(join(outDir, 'journeys-not-passing'), { recursive: true });
+  dropped.forEach((d, i) => {
+    writeFileSync(join(outDir, 'journeys-not-passing', journeyFileName(d.journey, i)), `${JSON.stringify(d.journey, null, 2)}\n`);
+    files.push(join('journeys-not-passing', journeyFileName(d.journey, i)));
+  });
+  const rows = surface ? coverageMap(surface, journeys, dropped, proof !== undefined) : null;
+  if (rows) {
+    writeFileSync(join(outDir, 'coverage.json'), `${JSON.stringify(rows, null, 2)}\n`);
+    files.push('coverage.json');
+  }
   writeFileSync(
     join(outDir, 'PROPOSAL.md'),
     [
@@ -354,6 +454,8 @@ export function writeProposal(outDir: string, repository: string, profile: Recor
       '',
       ...notes.map((n) => `- ${n}`),
       '',
+      ...(rows ? [renderCoverage(rows)] : []),
+      ...(dropped.length ? ['Journeys that do not pass today are kept in `journeys-not-passing/` for a person to switch on later. The factory does not run them.', ''] : []),
       ...(proof ? [renderProof(proof)] : ['Nothing was run. Use `--prove` to have the factory try every command on the base commit.', '']),
     ].join('\n'),
   );

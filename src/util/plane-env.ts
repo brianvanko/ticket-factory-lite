@@ -35,14 +35,15 @@ const PASS_PREFIXES = ['LC_', 'COMPOSE_', 'XDG_'];
 const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|DSN|DATABASE_URL|AUTH)/i;
 /** Shapes of real keys and tokens, whatever the variable is called. */
 const SECRET_VALUE =
-  /xox[abpors]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|AKIA[0-9A-Z]{16}|ATATT3[A-Za-z0-9_=-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|postgres(?:ql)?:\/\/[^:@/\s]+:[^@\s]{4,}@(?!localhost|127\.0\.0\.1|postgres[:/])/;
+  /xox[abpors]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|AKIA[0-9A-Z]{16}|ATATT3[A-Za-z0-9_=-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|postgres(?:ql)?:\/\/[^:@/\s]+:[^@\s]{4,}@(?!localhost|127\.0\.0\.1|postgres[:/]|\$\{[A-Z][A-Z0-9_]*_HOST\})/;
 
 /**
  * A value nobody could mistake for a real credential: it says so in words, or it points at this machine. Applications
  * often refuse to start without a session secret or a database URL, and a test run needs to give them one.
  */
 const STAND_IN_WORD = /(^|[^A-Za-z0-9])(test|testing|dummy|fake|synthetic|example|placeholder|changeme|not-?real|local|dev|development)([^A-Za-z0-9]|$)/i;
-const LOCAL_URL = /^[a-z][a-z0-9+.-]*:\/\/([^@/\s]*@)?(localhost|127\.0\.0\.1|\[::1\])([:/?]|$)/i;
+/** This machine, or a service the factory starts for the run, written as the profile writes it: `${POSTGRES_HOST}`. */
+const LOCAL_URL = /^[a-z][a-z0-9+.-]*:\/\/([^@/\s]*@)?(localhost|127\.0\.0\.1|\[::1\]|\$\{[A-Z][A-Z0-9_]*_HOST\})([:/?]|$)/i;
 /** Made only of the words people use for throwaway credentials (`root_password`, `postgres`, `yes`), and short. */
 const PLAIN_WORDS = /^((test|testing|dummy|fake|synthetic|example|placeholder|changeme|local|dev|root|admin|user|password|passwd|pass|pw|secret|db|database|mysql|mariadb|postgres|mongo|redis|app|my|yes|no|true|false|on|off|\d{1,6})[-_.]?)+$/i;
 export const isStandIn = (value: string): boolean => STAND_IN_WORD.test(value) || LOCAL_URL.test(value) || (value.length <= 40 && PLAIN_WORDS.test(value));

@@ -8,7 +8,7 @@ import { ConfigError, loadConfig, loadProfile, remoteUrl, resolveRepository, typ
 import { runFactory } from './factory.js';
 import { gitAuth, gitEnv, newRunId, type GitAuth } from './git.js';
 import { GitHub, githubCredential, type GithubCredential } from './github.js';
-import { agentProposal, inspectRepository, proveProposal, renderProof, renderProposal, writeProposal, type Proof } from './onboard.js';
+import { agentProposal, inspectRepository, proveProposal, renderProof, renderCoverage, coverageMap, renderProposal, writeProposal, type Proof, type SurfaceItem } from './onboard.js';
 import type { Journey } from './verification/journeys.js';
 import { DockerClaude } from './sandbox.js';
 import { JIRA_KEY, jiraClientFromEnv, jiraReporter, mockIssue, normalizeIssue, type Reporter } from './sources/jira.js';
@@ -229,6 +229,7 @@ async function cmdOnboard(argv: string[]): Promise<number> {
     const found = inspectRepository(work);
     let profile = found.profile;
     let journeys: Journey[] = [];
+    let surface: SurfaceItem[] | undefined;
     const notes = [...found.notes];
     if (v.agent) {
       // The agent starts the repository's own commands on this machine. Only on request, and with model access only.
@@ -239,6 +240,7 @@ async function cmdOnboard(argv: string[]): Promise<number> {
       if (a.proposal) {
         profile = a.proposal.profile;
         journeys = a.proposal.journeys;
+        surface = a.proposal.surface;
         // The agent's findings replace the guesses made from file names alone; what the files show about CI, Docker
         // and agent instructions is still worth a person's eye.
         const keep = notes.filter((n) => /^(Existing CI workflows|CI configuration found|No CI configuration|Found |There is an example env file|Agent instructions found)/.test(n));
@@ -256,12 +258,12 @@ async function cmdOnboard(argv: string[]): Promise<number> {
     }
     if (outDir) {
       if (existsSync(join(outDir, 'profile.yaml'))) fail(`${outDir} already holds a proposal; nothing was written`);
-      const files = writeProposal(outDir, name, profile, journeys, notes, proof);
+      const files = writeProposal(outDir, name, profile, journeys, notes, proof, surface);
       console.error(`[factory] proposal written to ${outDir}: ${files.join(', ')}. Review it before use.`);
       console.log(readFileSync(join(outDir, 'PROPOSAL.md'), 'utf8'));
       return 0;
     }
-    const text = [renderProposal({ profile, notes, suggestedBase: found.suggestedBase }, name), ...(proof ? [renderProof(proof).replace(/^/gm, '# ')] : []), ...(journeys.length ? ['# Proposed journeys (use --out-dir to get them as files):', ...journeys.map((j) => `#   ${j.name}`)] : [])].join('\n');
+    const text = [renderProposal({ profile, notes, suggestedBase: found.suggestedBase }, name), ...(proof ? [renderProof(proof).replace(/^/gm, '# ')] : []), ...(surface ? [renderCoverage(coverageMap(surface, journeys, proof?.dropped ?? [], proof !== undefined)).replace(/^/gm, '# ')] : []), ...(journeys.length ? ['# Proposed journeys (use --out-dir to get them as files):', ...journeys.map((j) => `#   ${j.name}`)] : [])].join('\n');
     if (v.out) {
       if (existsSync(v.out)) fail(`${v.out} exists; nothing was written`);
       writeFileSync(v.out, text);

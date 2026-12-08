@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import type { AgentRunner, ClaudeRequest, ClaudeResult } from '../src/claude.js';
-import { agentProposal, proveProposal, renderProof, writeProposal } from '../src/onboard.js';
+import { agentProposal, coverageMap, proveProposal, renderCoverage, renderProof, writeProposal } from '../src/onboard.js';
 import { JourneySchema } from '../src/verification/journeys.js';
 import { cleanupTemps, REPO_ROOT, tempDir } from './helpers.js';
 
@@ -66,6 +66,41 @@ describe('agent-assisted onboarding', () => {
   });
 });
 
+describe('the coverage map', () => {
+  const j = (name: string, ...paths: string[]) => JourneySchema.parse({ name, steps: paths.map((p) => (p.startsWith('/api') ? { path: p, expect: { status: 200 } } : { open: p, expect: { status: 200 } })) });
+
+  it('is decided by the factory from the paths the journeys name, not from what the agent says is covered', () => {
+    const surface = [
+      { path: '/login', kind: 'page' as const, reason: 'covered, trust me' },
+      { path: '/goals/[id]', kind: 'page' as const },
+      { path: '/api/users/:id', kind: 'api' as const },
+      { path: '/docs/[...slug]', kind: 'page' as const },
+      { path: '/billing', kind: 'page' as const, reason: 'calls a paid outside service' },
+      { path: '/settings', kind: 'page' as const },
+      { path: '/login', kind: 'page' as const },
+    ];
+    const kept = [j('a visitor signs in', '/login?next=%2F'), j('a user reads a goal', '/login', '/goals/42/'), j('docs open', '/docs/a/b')];
+    const dropped = [{ journey: j('the API returns a user', '/api/users/7'), why: 'does not pass on the base commit: status 500' }];
+    const rows = coverageMap(surface, kept, dropped, true);
+    expect(rows.map((r) => `${r.path} ${r.status}`)).toEqual(['/login covered', '/goals/[id] covered', '/api/users/:id failing', '/docs/[...slug] covered', '/billing not_covered', '/settings not_covered']);
+    expect(rows[0]).toMatchObject({ journeys: ['a visitor signs in', 'a user reads a goal'], reason: undefined });
+    expect(rows[2]).toMatchObject({ journeys: ['the API returns a user'], reason: 'does not pass on the base commit: status 500' });
+    expect(rows[5]!.reason).toBe('the agent gave no reason');
+    // A parameter matches one segment only, and a longer path is a different place.
+    expect(coverageMap([{ path: '/goals/[id]', kind: 'page' }], [j('x', '/goals/1/edit'), j('y', '/goals')], [], true)[0]!.status).toBe('not_covered');
+    // Nothing was run: a journey that names the place is a proposal, not coverage.
+    expect(coverageMap([{ path: '/login', kind: 'page' }], kept, [], false)[0]!.status).toBe('proposed');
+  });
+
+  it('reads with the gaps first, and says so when the agent listed nothing', () => {
+    const text = renderCoverage(coverageMap([{ path: '/a', kind: 'page' }, { path: '/b|c', kind: 'api', reason: 'needs | a database' }], [j('a opens', '/a')], [], true));
+    expect(text).toContain('**1 of 2 places are covered by a journey that passes today.**');
+    expect(text.indexOf('NOT covered')).toBeLessThan(text.indexOf('| covered |'));
+    expect(text).toContain('| `/b\\|c` | api | NOT covered | needs \\| a database |');
+    expect(renderCoverage([])).toContain('what the journeys leave out is not known');
+  });
+});
+
 describe('proof on the base commit', () => {
   it('runs every command and journey itself: what fails is marked optional or left out, and the proposal says why', async () => {
     const port = nextPort++;
@@ -89,8 +124,13 @@ describe('proof on the base commit', () => {
     expect(report).toContain('- FAILED (HTTP): a page that does not exist');
 
     const out = join(tempDir(), 'proposal');
-    const files = writeProposal(out, 'acme/orders', proof.proved.profile, proof.proved.journeys, ['from the agent'], proof);
-    expect(files).toEqual(['PROPOSAL.md', 'profile.yaml', 'journeys/001-the-api-lists-orders.json']);
+    const surface = [{ path: '/orders', kind: 'api' as const }, { path: '/nope', kind: 'page' as const }, { path: '/admin/[id]', kind: 'page' as const, reason: 'needs a signed-in user' }];
+    const files = writeProposal(out, 'acme/orders', proof.proved.profile, proof.proved.journeys, ['from the agent'], proof, surface);
+    // The journey that fails today is kept on record in a folder the factory never runs.
+    expect(files).toEqual(['PROPOSAL.md', 'profile.yaml', 'journeys/001-the-api-lists-orders.json', 'journeys-not-passing/001-a-page-that-does-not-exist.json', 'coverage.json']);
+    expect(proof.dropped.map((d) => d.journey.name)).toEqual(['a page that does not exist']);
+    expect(JSON.parse(readFileSync(join(out, 'coverage.json'), 'utf8')).map((r: { path: string; status: string }) => `${r.path} ${r.status}`)).toEqual(['/orders covered', '/nope failing', '/admin/[id] not_covered']);
+    expect(readFileSync(join(out, 'PROPOSAL.md'), 'utf8')).toMatch(/\*\*1 of 3 places are covered by a journey that passes today\.\*\*[\s\S]*`\/admin\/\[id\]` \| page \| NOT covered \| needs a signed-in user/);
     expect(parse(readFileSync(join(out, 'profile.yaml'), 'utf8'))).toMatchObject({ start: 'node server.mjs', verification: [{ run: 'sh ok.sh' }, { run: 'sh broken.sh', mandatory: false }] });
     expect(readFileSync(join(out, 'PROPOSAL.md'), 'utf8')).toMatch(/Nothing was registered and no access was granted[\s\S]*## Proof on the base commit/);
   });

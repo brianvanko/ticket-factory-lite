@@ -109,6 +109,20 @@ fail the base check for lack of local commands.
 - [ ] Attach screenshots, video and trace to the pull request, and mark each acceptance criterion as shown or not shown.
 - [ ] A failed journey goes back to the coder as repair feedback.
 
+### Journeys that reach pages behind sign-in
+
+Onboarding now reports what the journeys leave out (the coverage map). On an application with a login, most of the
+map reads "NOT covered: needs a signed-in user". Closing that gap:
+
+- [ ] Sign-in as a shared first step, so each journey does not repeat it: a profile names one sign-in journey, and the
+      runner starts the others from its saved session.
+- [ ] The test user's name and stand-in password in one place in the profile, referred to by journeys, not written
+      into each file.
+- [ ] A standing way to switch on a journey from `journeys-not-passing/` once the environment supports it.
+- [ ] Follow clicks when working out coverage, so a page reached through a link counts.
+- [ ] In a run's report, show the coverage of the files the change touched ("this change is in a page no journey
+      reaches").
+
 ### 4. The agent writes the journey for each ticket
 
 - [ ] For a ticket that changes what a person sees, the acceptance author writes a journey that walks the ticket's

@@ -253,6 +253,19 @@ npm run factory -- onboard --repo owner/name --agent --out-dir proposals/name   
   as written, nothing is added to the target repository: the result is `profile.yaml`, `journeys/*.json` and a
   `PROPOSAL.md` with the proof, for a person to review and copy into this repository.
 
+**Coverage.** A handful of passing journeys says nothing about what they leave out, so the agent also lists every place
+the application exposes (each page route, API endpoint or command, read from the code), and the proposal carries a
+coverage map: how many places a passing journey reaches, and for each of the others, why not.
+
+- The agent supplies the list. The factory decides what is covered, from the paths each journey opens or requests and
+  whether that journey passed on the base commit. The agent's own claim of coverage is not used.
+- A place is `covered`, `journey does not pass today`, or `NOT covered` with the reason (for example "needs a signed-in
+  user; there is no database to hold one"). The gaps are listed first. `coverage.json` holds the same rows.
+- A journey that does not pass today is not thrown away. It is written to `journeys-not-passing/`, which the factory
+  never runs, so a known gap stays on record until the environment can support it.
+- Limits: a place reached only by clicking is not counted, and the list is as complete as the agent's reading of the
+  code. A journey that opens a protected page and is sent to sign-in covers the guard, not the page.
+
 ## Branching
 
 The orchestrator decides the branches. Claude Code has no say and no credential to push.
