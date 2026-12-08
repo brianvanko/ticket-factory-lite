@@ -21,6 +21,8 @@ export interface Task {
   projectKey?: string;
   /** Value of the configured Jira repository field, if any. */
   repositoryHint?: string;
+  /** Repositories named by the ticket's labels (`factory-<registry key>`), without the prefix. */
+  labelHints?: string[];
 }
 
 export class ConfigError extends Error {
@@ -96,6 +98,8 @@ const RepoSchema = z.object({
   url: z.string().optional(),
   jiraProjects: z.array(z.string()).default([]),
   profile: z.string(),
+  /** The branch runs start from. Default: main, then develop. Naming it here authorizes it. */
+  baseBranch: z.string().optional(),
   /** Branches an explicit `--base` may name. Globs. */
   allowedBaseBranches: z.array(z.string()).default(['main', 'develop']),
   /** Changes to the shared profile for this repository only. */
@@ -140,6 +144,8 @@ const RegistrySchema = z.object({
     baseUrl: z.string().url().optional(),
     /** Custom field id that names the repository (a registry key or `owner/name`). */
     repositoryField: z.string().optional(),
+    /** A ticket label that starts with this names a repository: `factory-backend` means the registry entry `backend`. Empty turns it off. */
+    repositoryLabelPrefix: z.string().default('factory-'),
     acceptanceCriteriaField: z.string().optional(),
     /** Other custom fields to read: field id to the name shown to the agent. */
     customFields: z.record(z.string()).default({}),
@@ -201,13 +207,13 @@ export function profileCommands(profile: Profile): ProfileCommand[] {
   return profile.verification.map((c, i) => (typeof c === 'string' ? { name: c, run: c, mandatory: true, artifacts: [] } : { ...c, name: c.name ?? c.run ?? `command ${i + 1}`, mandatory: c.mandatory ?? true, artifacts: c.artifacts ?? [] }));
 }
 
-export type RepoSource = 'explicit' | 'jira-field' | 'jira-project';
+export type RepoSource = 'explicit' | 'jira-field' | 'jira-label' | 'jira-project';
 
 /**
  * Picks the repository for a task: the caller's choice, then the ticket's repository field, then the project mapping.
  * Whatever names it, the result is always an entry of the registry. Nothing outside the allowlist can come back.
  */
-export function resolveRepository(registry: Registry, task: Pick<Task, 'id' | 'projectKey' | 'repositoryHint'>, explicit?: string): { repo: RepoEntry; via: RepoSource } {
+export function resolveRepository(registry: Registry, task: Pick<Task, 'id' | 'projectKey' | 'repositoryHint' | 'labelHints'>, explicit?: string): { repo: RepoEntry; via: RepoSource } {
   const entries: RepoEntry[] = Object.entries(registry.repositories).map(([key, r]) => ({ ...r, key }));
   const byName = (name: string, what: string): RepoEntry => {
     const n = name.trim();
@@ -219,16 +225,25 @@ export function resolveRepository(registry: Registry, task: Pick<Task, 'id' | 'p
   if (explicit) return { repo: byName(explicit, 'repository'), via: 'explicit' };
   // A ticket that names a repository must name an authorized one. It never falls through to the project mapping.
   if (task.repositoryHint) return { repo: byName(task.repositoryHint, `the ticket's repository field value`), via: 'jira-field' };
+  // A label that names a repository works the same way: an unknown name is refused, and two names are not a choice the factory makes.
+  const labels = [...new Set(task.labelHints ?? [])];
+  if (labels.length > 1) throw new ConfigError(`the ticket's labels name more than one repository (${labels.join(', ')}). One run works on one repository: keep one label.`);
+  if (labels.length === 1) {
+    // People type labels by hand: founder_os and Founder-OS both mean the entry founder-os.
+    const plain = (s: string): string => s.toLowerCase().replace(/_/g, '-');
+    const close = entries.filter((e) => plain(e.key) === plain(labels[0]!));
+    return { repo: close.length === 1 ? close[0]! : byName(labels[0]!, `the ticket's label`), via: 'jira-label' };
+  }
   if (task.projectKey) {
     const hits = entries.filter((e) => e.jiraProjects.includes(task.projectKey!));
     if (hits.length === 1) return { repo: hits[0]!, via: 'jira-project' };
-    if (hits.length > 1) throw new ConfigError(`Jira project ${task.projectKey} maps to more than one repository (${hits.map((h) => h.key).join(', ')}). Pass --repo, or set the ticket's repository field.`);
+    if (hits.length > 1) throw new ConfigError(`Jira project ${task.projectKey} maps to more than one repository (${hits.map((h) => h.key).join(', ')}). Pass --repo, set the ticket's repository field, or add the label ${registry.jira.repositoryLabelPrefix}<registry key> to the ticket.`);
     throw new ConfigError(`Jira project ${task.projectKey} is not mapped to a repository. Pass --repo, or add it to jiraProjects in the registry.`);
   }
   throw new ConfigError('no repository given: pass --repo <key or owner/name>');
 }
 
-export const baseBranchAllowed = (repo: RepoEntry, branch: string): boolean => matchesAny(branch, repo.allowedBaseBranches);
+export const baseBranchAllowed = (repo: RepoEntry, branch: string): boolean => branch === repo.baseBranch || matchesAny(branch, repo.allowedBaseBranches);
 
 export function remoteUrl(registry: Registry, repo: RepoEntry): string {
   return repo.url ?? `${registry.github.gitUrl.replace(/\/$/, '')}/${repo.repository}.git`;

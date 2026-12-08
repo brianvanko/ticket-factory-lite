@@ -25,6 +25,13 @@ describe('base branch selection', () => {
     await expect(selectBaseBranch({ url: remote.url, isAllowed: allow(['main', 'develop']) })).rejects.toBeInstanceOf(BranchError);
   });
 
+  it('the branch the registry names wins over main, and an explicit override wins over it', async () => {
+    const remote = makeRemote(['main', 'master']);
+    expect(await selectBaseBranch({ url: remote.url, configured: 'master', isAllowed: allow(['main']) })).toEqual({ branch: 'master', sha: remote.sha, reason: 'set in the registry' });
+    expect((await selectBaseBranch({ url: remote.url, configured: 'master', override: 'main', isAllowed: allow(['main']) })).branch).toBe('main');
+    await expect(selectBaseBranch({ url: remote.url, configured: 'trunk', isAllowed: allow(['main']) })).rejects.toThrow(/baseBranch in the registry\) does not exist/);
+  });
+
   it('an authorized explicit override wins over main', async () => {
     const remote = makeRemote(['main', 'develop', 'release/1']);
     expect((await selectBaseBranch({ url: remote.url, override: 'develop', isAllowed: allow(['main', 'develop']) })).branch).toBe('develop');

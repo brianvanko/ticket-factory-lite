@@ -18,6 +18,7 @@ limits:
 jira:
   # baseUrl: https://example-company.atlassian.net      (or JIRA_BASE_URL)
   # repositoryField: customfield_10050                  a field whose value names a registry key or owner/name
+  # repositoryLabelPrefix: factory-                     the label factory-<registry key> on a ticket names the repository
   # acceptanceCriteriaField: customfield_10040
   # customFields: { customfield_10060: Environment }
   maxComments: 10
@@ -46,9 +47,9 @@ repositories:
     profile: node
     allowedBaseBranches: [main, develop, "release/*"]
 
-  # A real, public repository, used to show a run in GitHub Actions. Its default branch is master, so that is authorized here.
+  # A real, public repository, used to show a run in GitHub Actions. It has no main or develop branch, so its branch is named here.
   founder-os:
     repository: brianvanko/founder-os
     jiraProjects: [FOS]
     profile: founder-os
-    allowedBaseBranches: [master]
+    baseBranch: master

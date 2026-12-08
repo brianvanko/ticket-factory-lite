@@ -206,7 +206,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
 
     if (!opts.dryRun && !opts.localOnly && !deps.codeHost) throw new ConfigError('no GitHub credential: set GH_APP_ID and GH_APP_PRIVATE_KEY, or FACTORY_GITHUB_TOKEN, or run with --local-only');
 
-    const base = await selectBaseBranch({ url, auth: deps.gitAuth, override: opts.baseBranch, isAllowed: (b) => baseBranchAllowed(repo, b) });
+    const base = await selectBaseBranch({ url, auth: deps.gitAuth, override: opts.baseBranch, configured: repo.baseBranch, isAllowed: (b) => baseBranchAllowed(repo, b) });
     const branch = featureBranch(task.id, runId);
     report.base = { branch: base.branch, sha: base.sha, selectedBecause: base.reason };
     report.branch = branch;

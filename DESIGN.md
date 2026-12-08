@@ -138,12 +138,15 @@ Decisions that differ from the task description, and why:
 ## 7. Branching rules (in `src/git.ts`, tested with real repositories)
 
 1. Explicit override: must match the repository's `allowedBaseBranches` and exist on the remote.
-2. Else `main` if it exists, else `develop`, else fail. Never `master`, never the default branch.
-3. Branch existence is read with `git ls-remote`. A non-zero exit is classified as authentication, not found or
+2. Else the repository's `baseBranch` in the registry, when one is set. It must exist on the remote. Naming it there
+   authorizes it.
+3. Else `main` if it exists, else `develop`, else fail. Never `master`, never the default branch, unless the registry
+   names it.
+4. Branch existence is read with `git ls-remote`. A non-zero exit is classified as authentication, not found or
    inaccessible, or network, and is an error. Only an empty, successful answer means "missing".
-4. The base commit SHA is recorded from the fetch. The feature branch is `factory/<task-id>-<5 hex>`.
-5. A push is refused unless the branch starts with `factory/` and is not the base, `main`, `develop` or `master`.
-6. Before the PR opens, the base is read again. If it moved, the report and the PR say so. Nothing is rebased.
+5. The base commit SHA is recorded from the fetch. The feature branch is `factory/<task-id>-<5 hex>`.
+6. A push is refused unless the branch starts with `factory/` and is not the base, `main`, `develop` or `master`.
+7. Before the PR opens, the base is read again. If it moved, the report and the PR say so. Nothing is rebased.
 
 ## 8. Security boundary
 

@@ -41,6 +41,17 @@ describe('repository resolution and authorization', () => {
     expect(resolveRepository(r, { id: 'WEB-1', projectKey: 'WEB', repositoryHint: 'acme/payments' })).toMatchObject({ repo: { key: 'payments' }, via: 'jira-field' });
   });
 
+  it('then a factory-<key> label, which also settles a project shared by several repositories', () => {
+    expect(resolveRepository(r, { id: 'SHARED-1', projectKey: 'SHARED', labelHints: ['payments'] })).toMatchObject({ repo: { key: 'payments' }, via: 'jira-label' });
+    // The label works from any project, mapped or not, and forgives case and an underscore for a dash.
+    expect(resolveRepository(r, { id: 'OTHER-9', projectKey: 'OTHER', labelHints: ['Payments'] }).repo.key).toBe('payments');
+    // The repository field still wins over a label.
+    expect(resolveRepository(r, { id: 'WEB-1', projectKey: 'WEB', repositoryHint: 'backend', labelHints: ['payments'] })).toMatchObject({ via: 'jira-field', repo: { key: 'backend' } });
+    // A label is a claim by whoever edited the ticket: an unknown name is refused, and it never falls through to the project.
+    expect(() => resolveRepository(r, { id: 'WEB-1', projectKey: 'WEB', labelHints: ['evil'] })).toThrow(/not an authorized repository/);
+    expect(() => resolveRepository(r, { id: 'WEB-1', projectKey: 'WEB', labelHints: ['backend', 'payments'] })).toThrow(/more than one repository \(backend, payments\)/);
+  });
+
   it('3. then the project mapping', () => {
     expect(resolveRepository(r, { id: 'WEB-1', projectKey: 'WEB' })).toMatchObject({ repo: { key: 'frontend' }, via: 'jira-project' });
   });

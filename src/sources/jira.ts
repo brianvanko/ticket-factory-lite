@@ -134,6 +134,8 @@ export function normalizeIssue(raw: RawIssue, cfg: JiraConfig, baseUrl?: string)
     .map((c) => ({ author: c.author?.displayName ?? 'unknown', created: c.created ?? '', text: adfToText(c.body) }))
     .filter((c) => c.text && !c.text.includes('[factory:'));
   const hint = cfg.repositoryField ? fieldText(f[cfg.repositoryField]) : '';
+  const prefix = cfg.repositoryLabelPrefix;
+  const labelHints = prefix ? (Array.isArray(f.labels) ? f.labels : []).filter((l): l is string => typeof l === 'string' && l.startsWith(prefix) && l.length > prefix.length).map((l) => l.slice(prefix.length)) : [];
   return {
     id: raw.key,
     source: 'jira',
@@ -144,6 +146,7 @@ export function normalizeIssue(raw: RawIssue, cfg: JiraConfig, baseUrl?: string)
     fields,
     projectKey: f.project?.key ?? raw.key.split('-')[0],
     ...(hint ? { repositoryHint: hint } : {}),
+    ...(labelHints.length ? { labelHints } : {}),
     ...(baseUrl ? { url: `${baseUrl.replace(/\/$/, '')}/browse/${raw.key}` } : {}),
   };
 }

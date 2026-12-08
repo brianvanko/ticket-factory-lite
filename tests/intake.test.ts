@@ -7,7 +7,7 @@ import { extractCriteria, manualTask } from '../src/sources/manual.js';
 import { cleanupTemps, fakeFetch, REPO_ROOT, tempDir } from './helpers.js';
 
 afterEach(cleanupTemps);
-const cfg = { repositoryField: 'customfield_10050', acceptanceCriteriaField: 'customfield_10040', customFields: { customfield_10060: 'Environment' }, maxComments: 2, report: { enabled: false, transitions: {} } };
+const cfg = { repositoryField: 'customfield_10050', acceptanceCriteriaField: 'customfield_10040', customFields: { customfield_10060: 'Environment' }, repositoryLabelPrefix: 'factory-', maxComments: 2, report: { enabled: false, transitions: {} } };
 const p = (text: string): object => ({ type: 'paragraph', content: [{ type: 'text', text }] });
 
 describe('manual task intake', () => {
@@ -64,6 +64,13 @@ describe('Jira normalization', () => {
       comment: { total: 3, comments: [{ author: { displayName: 'A' }, created: '1', body: p('old') as never }, { author: { displayName: 'B' }, created: '2', body: p('newer') as never }, { author: { displayName: 'Bot' }, created: '3', body: p('done [factory:x:started]') as never }] },
     },
   };
+
+  it('reads factory-<key> labels as repository names and ignores every other label', () => {
+    const labelled = { ...issue, fields: { ...issue.fields, labels: ['factory', 'checkout', 'factory-backend', 'factory-'] } };
+    expect(normalizeIssue(labelled, cfg).labelHints).toEqual(['backend']);
+    expect(normalizeIssue(issue, cfg).labelHints).toBeUndefined();
+    expect(normalizeIssue(labelled, { ...cfg, repositoryLabelPrefix: '' }).labelHints).toBeUndefined();
+  });
 
   it('maps summary, description, criteria, custom fields, comments, project and URL', () => {
     const t = normalizeIssue(issue, cfg, 'https://acme.atlassian.net/');

@@ -88,7 +88,7 @@ export class BranchError extends Error {
 export interface BaseSelection {
   branch: string;
   sha: string;
-  reason: 'explicit override' | 'main exists' | 'develop exists (no main)';
+  reason: 'explicit override' | 'set in the registry' | 'main exists' | 'develop exists (no main)';
 }
 
 const BRANCH_NAME = /^(?!-)(?!.*\.\.)(?!.*[\s~^:?*[\\])(?!.*@\{)(?!.*\/\/)[A-Za-z0-9._/-]{1,200}(?<![./])$/;
@@ -100,7 +100,7 @@ const BRANCH_NAME = /^(?!-)(?!.*\.\.)(?!.*[\s~^:?*[\\])(?!.*@\{)(?!.*\/\/)[A-Za-
  *   3. `develop`, if it exists;
  *   4. otherwise an error. Never `master`, never the repository's default branch.
  */
-export async function selectBaseBranch(o: { url: string; auth?: GitAuth; override?: string; isAllowed: (branch: string) => boolean }): Promise<BaseSelection> {
+export async function selectBaseBranch(o: { url: string; auth?: GitAuth; override?: string; configured?: string; isAllowed: (branch: string) => boolean }): Promise<BaseSelection> {
   if (o.override !== undefined) {
     const name = o.override.trim();
     if (!BRANCH_NAME.test(name)) throw new BranchError(`"${o.override}" is not a valid branch name`);
@@ -110,12 +110,19 @@ export async function selectBaseBranch(o: { url: string; auth?: GitAuth; overrid
     if (!sha) throw new BranchError(`base branch "${name}" does not exist on the remote`);
     return { branch: name, sha, reason: 'explicit override' };
   }
+  if (o.configured !== undefined) {
+    const name = o.configured.trim();
+    if (!BRANCH_NAME.test(name)) throw new BranchError(`"${o.configured}" (baseBranch in the registry) is not a valid branch name`);
+    const sha = (await remoteBranches(o.url, [name], o.auth)).get(name);
+    if (!sha) throw new BranchError(`base branch "${name}" (baseBranch in the registry) does not exist on the remote`);
+    return { branch: name, sha, reason: 'set in the registry' };
+  }
   const found = await remoteBranches(o.url, ['main', 'develop'], o.auth);
   const main = found.get('main');
   if (main) return { branch: 'main', sha: main, reason: 'main exists' };
   const develop = found.get('develop');
   if (develop) return { branch: 'develop', sha: develop, reason: 'develop exists (no main)' };
-  throw new BranchError('the remote has neither a main nor a develop branch. The factory does not fall back to master or to the default branch; pass --base with an authorized branch.');
+  throw new BranchError('the remote has neither a main nor a develop branch. The factory does not fall back to master or to the default branch; set baseBranch for the repository in the registry, or pass --base with an authorized branch.');
 }
 
 export const newRunId = (): string => randomBytes(3).toString('hex').slice(0, 5);

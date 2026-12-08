@@ -141,8 +141,14 @@ The repository is resolved in this order, and the result is always checked again
 
 1. `--repo`, as a registry key or `owner/name`.
 2. The Jira repository field (`jira.repositoryField`). A ticket that names an unauthorized repository is refused; it
-   does not fall through to step 3.
-3. The Jira project mapping (`jiraProjects`). A project mapped to two repositories is refused as ambiguous.
+   does not fall through to the next step.
+3. A label on the ticket, `factory-<registry key>`, on a ticket of any Jira project. Case does not matter and `_` may
+   stand for `-`. An unknown name, or two such labels, is refused.
+4. The Jira project mapping (`jiraProjects`). A project mapped to two repositories is refused as ambiguous unless the
+   ticket names one of them by field or label.
+
+The base branch is `--base` if given (it must be in `allowedBaseBranches`), else the entry's `baseBranch`, else `main`,
+else `develop`. A repository whose branch is `master` or anything else sets `baseBranch: master` on its entry.
 
 `npm run factory -- check` validates the registry and every profile it uses.
 
@@ -333,7 +339,7 @@ web request to GitHub. What fires the rule is your choice in Jira:
 
 | To start a run when... | Rule trigger | Condition |
 |---|---|---|
-| a label is added | Field value changed: `Labels` | Labels contains `factory` |
+| a label is added | Field value changed: `Labels` | Labels contains `factory` (one repository per project), or a label that starts with `factory-` (see below) |
 | a ticket reaches a status | Issue transitioned to "Ready for factory" | none |
 | someone clicks a button on the ticket | Manual trigger | none |
 
@@ -343,6 +349,14 @@ To set one up: Project settings → Automation → Create rule, pick the trigger
 - URL: `https://api.github.com/repos/<org>/<factory-repo>/dispatches`
 - Method: `POST`. Headers: `Accept: application/vnd.github+json`, `Authorization: Bearer <token>`
 - Body: `{"event_type": "factory-run", "client_payload": {"issue_key": "{{issue.key}}"}}`
+
+When a Jira project covers several repositories, the label says which one: `factory-<registry key>`, for example
+`factory-backend`. The factory reads the ticket's labels itself, so the rule's body stays the same for every repository
+and a new repository needs no change in Jira. The name must be a registry entry; an unknown name, or two such labels on
+one ticket, stops the run. `jira.repositoryLabelPrefix` changes the prefix, and an empty value turns this off.
+
+The body can also carry `"repository"` and `"base"` in `client_payload`. Both are checked against the registry like
+`--repo` and `--base`. They are rarely needed: the label names the repository, and the registry names the branch.
 
 The token is a fine-grained token or App token limited to the factory repository, with `Contents: read and write` (the
 permission `repository_dispatch` needs). Only the key travels; the ticket's text is read from Jira by the factory.
