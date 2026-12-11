@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { buildClaudeArgs, lineCollector, parseStream, toResult, type AgentRunner, type ClaudeRequest, type ClaudeResult } from './claude.js';
 import { ConfigError } from './config.js';
+import { EgressSidecar, egressVariables } from './egress.js';
 import { run } from './util/exec.js';
 import { planeEnv } from './util/plane-env.js';
 
@@ -78,10 +79,7 @@ export function agentContainerArgs(o: { name: string; image: string; memory: str
       : { ANTHROPIC_BASE_URL: o.proxyUrl, ANTHROPIC_API_KEY: o.runToken }),
     NO_PROXY: o.proxyHost,
     no_proxy: o.proxyHost,
-    HTTPS_PROXY: o.egressUrl,
-    HTTP_PROXY: o.egressUrl,
-    https_proxy: o.egressUrl,
-    http_proxy: o.egressUrl,
+    ...egressVariables(o.egressUrl),
     GIT_TERMINAL_PROMPT: '0',
   };
   return [
@@ -107,15 +105,16 @@ export class DockerClaude implements AgentRunner {
   private readonly id: string;
   private readonly runToken = randomBytes(24).toString('hex');
   private ready: Promise<void> | null = null;
+  private readonly egress: EgressSidecar;
 
   constructor(private readonly o: SandboxOptions) {
     this.id = `tfl-${o.runId.replace(/[^a-z0-9]/gi, '').toLowerCase()}-${randomBytes(2).toString('hex')}`;
+    this.egress = new EgressSidecar({ root: o.root, name: `${this.id}-egress`, outNet: this.outNet });
   }
 
   private get net(): string { return `${this.id}-net`; }
   private get outNet(): string { return `${this.id}-out`; }
   private get proxy(): string { return `${this.id}-proxy`; }
-  private get egress(): string { return `${this.id}-egress`; }
 
   private docker(args: string[], extraEnv: Record<string, string> = {}, timeoutMs = 120_000): ReturnType<typeof run> {
     // The Docker CLI runs with an allowlisted environment. The key is added for the one call that starts the proxy.
@@ -149,8 +148,7 @@ export class DockerClaude implements AgentRunner {
       proxyEnv,
     );
     await this.must(['network', 'connect', this.net, this.proxy]);
-    await this.must(['run', '-d', '--name', this.egress, '--network', this.outNet, '-v', `${join(this.o.root, 'docker/egress/squid.conf')}:/etc/squid/squid.conf:ro`, 'ubuntu/squid:latest'], {}, 10 * 60_000);
-    await this.must(['network', 'connect', this.net, this.egress]);
+    await this.egress.start(this.net);
   }
 
   async run(req: ClaudeRequest): Promise<ClaudeResult> {
@@ -168,7 +166,7 @@ export class DockerClaude implements AgentRunner {
       modelNet: this.net,
       proxyUrl: `http://${this.proxy}:8080`,
       proxyHost: this.proxy,
-      egressUrl: `http://${this.egress}:3128`,
+      egressUrl: this.egress.url,
       runToken: this.runToken,
       ...(this.o.model.kind === 'bedrock' ? { bedrock: { region: this.o.model.region, pins: this.o.model.pins } } : {}),
       extraEnv: req.env,
@@ -188,7 +186,8 @@ export class DockerClaude implements AgentRunner {
   async dispose(): Promise<void> {
     if (!this.ready) return;
     await this.ready.catch(() => undefined);
-    await this.docker(['rm', '-f', '-v', this.proxy, this.egress]);
+    await this.docker(['rm', '-f', '-v', this.proxy]);
+    await this.egress.remove();
     await this.docker(['network', 'rm', this.net, this.outNet]);
   }
 }
