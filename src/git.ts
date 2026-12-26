@@ -294,7 +294,7 @@ export async function pushNewBranch(o: { repoDir: string; url: string; auth?: Gi
   assertPushable(o.branch, o.base);
   const existing = await remoteBranches(o.url, [o.branch], o.auth);
   if (existing.has(o.branch)) throw new BranchError(`${o.branch} already exists on the remote; the factory never reuses or overwrites a branch`);
-  const r = await run('git', ['push', '-q', o.url, `${o.sha}:refs/heads/${o.branch}`], { cwd: o.repoDir, env: gitEnv(o.auth), timeoutMs: GIT_TIMEOUT_MS });
+  const r = await run('git', [...SAFE, 'push', '-q', o.url, `${o.sha}:refs/heads/${o.branch}`], { cwd: o.repoDir, env: gitEnv(o.auth), timeoutMs: GIT_TIMEOUT_MS });
   if (r.code !== 0 || r.timedOut) {
     if (/\[rejected\]|non-fast-forward|already exists/i.test(r.stderr)) throw new BranchError(`${o.branch} was created by someone else during the push; nothing was overwritten`);
     const kind = classifyRemoteFailure(r.stderr, r.timedOut);
