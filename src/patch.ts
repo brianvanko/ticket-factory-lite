@@ -20,7 +20,7 @@ export const DEFAULT_PROTECTED_PATHS: string[] = [
   '**/.eslintrc*', '**/eslint.config.*', '**/.prettierrc*', '**/biome.json', '**/tsconfig*.json',
   '**/vitest.config.*', '**/vitest.workspace.*', '**/vite.config.*', '**/jest.config.*', '**/playwright.config.*', '**/cypress.config.*', '**/.mocharc*', '**/karma.conf.*',
   '**/pytest.ini', '**/tox.ini', '**/conftest.py', '**/.nycrc*', '**/.c8rc*', '**/codecov.yml', '**/sonar-project.properties',
-  '**/.env', '**/.env.*', '**/.npmrc', '**/Makefile',
+  '**/.env', '**/.env.*', '**/osv-scanner.toml', '**/.npmrc', '**/Makefile',
 ];
 
 /**

@@ -71,6 +71,8 @@ const ProfileSchema = z.object({
     ready: z.object({ command: z.string().optional(), timeoutSeconds: z.number().positive().default(90) }).strict().prefault({}),
     memory: z.string().default('1g'),
   }).strict()).default({}),
+  /** Scans of the change. Only findings the base commit did not have fail the run. Needs Docker. Off by default. */
+  scanners: z.object({ gitleaks: z.boolean().default(false), osv: z.boolean().default(false) }).strict().prefault({}),
   blackbox: z.object({ required: z.boolean().default(false) }).strict().prefault({}),
   acceptance: z.object({ required: z.boolean().default(false) }).strict().prefault({}),
   review: z.object({ required: z.boolean().default(true) }).strict().prefault({}),
