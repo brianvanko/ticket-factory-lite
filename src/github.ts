@@ -1,6 +1,7 @@
 // GitHub as the code host: a short-lived token for one repository, and a draft pull request. Adapted from ticket-factory
 // src/prset/github.ts (MIT). Merge, approve, integrate and revert are not here: the factory never merges.
 import { createSign } from 'node:crypto';
+import type { CiCheck } from './ci.js';
 import type { Registry, RepoEntry } from './config.js';
 import { run } from './util/exec.js';
 import { HttpError, JsonApi, type Fetch } from './util/http.js';
@@ -31,12 +32,12 @@ export interface GithubCredential {
  * An installation token of the organization's GitHub App that works for exactly one repository, with write access to
  * contents and pull requests and nothing else. It expires by itself after an hour and is revoked when the run ends.
  */
-export async function mintInstallationToken(o: { apiUrl: string; appId: string; privateKey: string; slug: string; fetch?: Fetch; retryDelayMs?: number }): Promise<GithubCredential> {
+export async function mintInstallationToken(o: { apiUrl: string; appId: string; privateKey: string; slug: string; fetch?: Fetch; retryDelayMs?: number; extraPermissions?: Record<string, 'read' | 'write'> }): Promise<GithubCredential> {
   const app = new JsonApi('GitHub', o.apiUrl.replace(/\/$/, ''), { ...HEADERS, authorization: `Bearer ${appJwt(o.appId, o.privateKey)}` }, o.fetch, o.retryDelayMs);
   const installation = await app.find<{ id: number }>(`/repos/${o.slug}/installation`);
   if (!installation) throw new Error(`the GitHub App is not installed on ${o.slug}, so the factory has no access to it`);
   const name = o.slug.split('/')[1]!;
-  const made = await app.request<{ token: string }>('POST', `/app/installations/${installation.id}/access_tokens`, { repositories: [name], permissions: { contents: 'write', pull_requests: 'write' } });
+  const made = await app.request<{ token: string }>('POST', `/app/installations/${installation.id}/access_tokens`, { repositories: [name], permissions: { contents: 'write', pull_requests: 'write', ...o.extraPermissions } });
   return {
     token: made.token,
     kind: 'github-app',
@@ -52,10 +53,10 @@ export async function mintInstallationToken(o: { apiUrl: string; appId: string; 
  * in FACTORY_GITHUB_TOKEN, or, only when asked for with `--github-auth gh`, the local GitHub CLI login for disposable
  * development repositories. Null when there is none: enough for a local-only run on a local repository.
  */
-export async function githubCredential(registry: Registry, repo: RepoEntry, o: { env?: NodeJS.ProcessEnv; useGhCli?: boolean; fetch?: Fetch } = {}): Promise<GithubCredential | null> {
+export async function githubCredential(registry: Registry, repo: RepoEntry, o: { env?: NodeJS.ProcessEnv; useGhCli?: boolean; fetch?: Fetch; extraPermissions?: Record<string, 'read' | 'write'> } = {}): Promise<GithubCredential | null> {
   const env = o.env ?? process.env;
   if (env.GH_APP_ID && env.GH_APP_PRIVATE_KEY) {
-    return mintInstallationToken({ apiUrl: registry.github.apiUrl, appId: env.GH_APP_ID, privateKey: env.GH_APP_PRIVATE_KEY.replace(/\\n/g, '\n'), slug: repo.repository, fetch: o.fetch });
+    return mintInstallationToken({ apiUrl: registry.github.apiUrl, appId: env.GH_APP_ID, privateKey: env.GH_APP_PRIVATE_KEY.replace(/\\n/g, '\n'), slug: repo.repository, fetch: o.fetch, extraPermissions: o.extraPermissions });
   }
   if (env.FACTORY_GITHUB_TOKEN) return { token: env.FACTORY_GITHUB_TOKEN, kind: 'token', revoke: async () => undefined };
   if (o.useGhCli) {
@@ -90,13 +91,107 @@ export interface CodeHost {
   /** Open pull requests whose head branch starts with `prefix`, for the duplicate check. Every page is read. */
   openPrsWithPrefix(slug: string, prefix: string): Promise<PullRequest[]>;
   openDraftPr(o: { slug: string; branch: string; base: string; title: string; body: string }): Promise<PullRequest>;
+  /** The checks and statuses on one commit. Read only. */
+  commitChecks?(slug: string, sha: string): Promise<CiCheck[]>;
+  /** The end of the log of one check, or an empty string when there is none to read. */
+  checkLog?(slug: string, check: CiCheck): Promise<string>;
+  /** A comment on a pull request or an issue. */
+  comment?(slug: string, number: number, body: string): Promise<void>;
+}
+
+interface GhCheckRun {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  html_url?: string;
+  app?: { slug?: string };
+  output?: { title?: string | null; summary?: string | null; text?: string | null };
+}
+
+const MAX_CHECKS = 300;
+const MAX_LOG_DOWNLOAD = 20 * 1024 * 1024;
+const LOG_TAIL = 64 * 1024;
+
+const checkState = (status: string, conclusion: string | null): CiCheck['state'] =>
+  status !== 'completed' ? 'pending'
+    : conclusion === 'success' ? 'passed'
+      : conclusion === 'neutral' || conclusion === 'skipped' ? 'neutral'
+        : conclusion === 'failure' || conclusion === 'timed_out' ? 'failed'
+          : 'inconclusive';
+
+/** Reads a response to its end, keeping only the last part, and gives up on one that is too large. */
+async function tailOf(res: Response): Promise<string> {
+  if (!res.body) return '';
+  let kept = Buffer.alloc(0);
+  let total = 0;
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    total += chunk.length;
+    kept = Buffer.concat([kept, chunk]).subarray(-LOG_TAIL);
+    if (total > MAX_LOG_DOWNLOAD) break;
+  }
+  return kept.toString('utf8');
 }
 
 export class GitHub implements CodeHost {
   private readonly api: JsonApi;
+  private readonly headers: Record<string, string>;
+  private readonly apiUrl: string;
+  private readonly fetchImpl: Fetch;
 
   constructor(o: { apiUrl: string; token: string; fetch?: Fetch; retryDelayMs?: number }) {
-    this.api = new JsonApi('GitHub', o.apiUrl.replace(/\/$/, ''), { ...HEADERS, authorization: `Bearer ${o.token}` }, o.fetch, o.retryDelayMs);
+    this.apiUrl = o.apiUrl.replace(/\/$/, '');
+    this.fetchImpl = o.fetch ?? fetch;
+    this.headers = { ...HEADERS, authorization: `Bearer ${o.token}` };
+    this.api = new JsonApi('GitHub', this.apiUrl, this.headers, o.fetch, o.retryDelayMs);
+  }
+
+  /** A run that waits for CI can outlast an installation token; the next request uses the new one. */
+  useToken(token: string): void {
+    this.headers.authorization = `Bearer ${token}`;
+  }
+
+  async commitChecks(repo: string, sha: string): Promise<CiCheck[]> {
+    const all = async <T>(path: string, field: string): Promise<T[]> => {
+      const out: T[] = [];
+      for (let page = 1; ; page++) {
+        const got = await this.api.request<Record<string, unknown>>('GET', `${path}?per_page=100&page=${page}`);
+        const items = got[field] as T[];
+        out.push(...items);
+        if (items.length < 100) return out;
+        if (out.length >= MAX_CHECKS) throw new Error(`more than ${MAX_CHECKS} checks on one commit; refusing to judge a partial list`);
+      }
+    };
+    const runs = await all<GhCheckRun>(`/repos/${slug(repo)}/commits/${sha}/check-runs`, 'check_runs');
+    const statuses = await all<{ context: string; state: string; description?: string; target_url?: string }>(`/repos/${slug(repo)}/commits/${sha}/status`, 'statuses');
+    return [
+      ...runs.map((r): CiCheck => ({
+        name: r.name,
+        state: checkState(r.status, r.conclusion),
+        url: r.html_url,
+        summary: [r.output?.title, r.output?.summary, r.output?.text].filter(Boolean).join('\n').slice(-4000),
+        ...(r.app?.slug === 'github-actions' ? { jobId: r.id } : {}),
+      })),
+      ...statuses.map((s): CiCheck => ({ name: s.context, state: s.state === 'success' ? 'passed' : s.state === 'pending' ? 'pending' : 'failed', url: s.target_url, summary: (s.description ?? '').slice(0, 500) })),
+    ];
+  }
+
+  /** Only GitHub Actions job logs can be read this way. The signed download address gets no credential. */
+  async checkLog(repo: string, check: CiCheck): Promise<string> {
+    if (!check.jobId) return '';
+    const res = await this.fetchImpl(`${this.apiUrl}/repos/${slug(repo)}/actions/jobs/${check.jobId}/logs`, { headers: this.headers, redirect: 'manual', signal: AbortSignal.timeout(60_000) });
+    const next = res.headers.get('location');
+    if (res.status >= 300 && res.status < 400 && next) {
+      const target = new URL(next);
+      if (target.protocol !== 'https:') return '';
+      const file = await this.fetchImpl(target.href, { redirect: 'error', signal: AbortSignal.timeout(60_000) });
+      return file.ok ? tailOf(file) : '';
+    }
+    return res.ok ? tailOf(res) : '';
+  }
+
+  async comment(repo: string, number: number, body: string): Promise<void> {
+    await this.api.request('POST', `/repos/${slug(repo)}/issues/${number}/comments`, { body: outbound(body).slice(0, 60_000) }, { retry: 'safe-only' });
   }
 
   async openPrsWithPrefix(slug: string, prefix: string): Promise<PullRequest[]> {

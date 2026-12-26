@@ -368,6 +368,28 @@ exist on the issue is a warning. Jira writes are off in a dry run, in a local-on
 
 For local work without Jira: `npm run factory -- run --jira WEB-123 --jira-mock examples/jira --dry-run`.
 
+## The pull request's own CI
+
+```yaml
+repositories:
+  frontend:
+    ci: { enabled: true, timeoutMinutes: 30, appearMinutes: 5, required: [build, test] }   # off by default
+```
+
+After opening the draft, the factory reads the checks and commit statuses on the pushed commit until they finish. It
+succeeds only on green. On red it gives the coder the end of the failed logs, reruns every local gate and pushes the fix
+as a new commit (never a force-push; if anyone else pushed to the branch, it stops). These count against the same repair
+limit; when it is used up the draft is left open with a "pipeline failing" comment. No check at all, a cancelled check or
+a timeout ends as `ci_unverified`, not success.
+
+- Read only: the factory starts, re-runs and changes nothing in CI. The App needs `Checks`, `Commit statuses` and
+  `Actions` **read** permission in addition; they are requested only for repositories with `ci.enabled`.
+- Logs can be read for GitHub Actions jobs only. For other CI systems the coder gets the check's own summary.
+- Set `required` if checks can register more than a poll apart: otherwise an early green can be judged complete.
+- The wait counts against the run's `--timeout` (90 minutes by default) and holds a runner.
+- A log is untrusted text, written partly by the change itself. It is bounded, redacted and labelled for the coder,
+  which holds no credential.
+
 ### Triggering from Jira Automation
 
 No webhook server is needed, and the factory does not watch Jira. A Jira Automation rule starts a run by sending one
@@ -430,7 +452,7 @@ Set up once, in the factory repository:
 | Variable (optional) | `FACTORY_AGENT_MODE`, `FACTORY_VERIFY_MODE` | `docker` by default in the workflow |
 
 **The GitHub App.** Create an organization-owned App with repository permissions `Contents: Read and write` and
-`Pull requests: Read and write`, nothing else, no webhook. Install it on the repositories in the registry only. For each
+`Pull requests: Read and write` (plus the read permissions above if you use `ci`), nothing else, no webhook. Install it on the repositories in the registry only. For each
 run the factory signs a short-lived app token, asks for an installation token limited to the **one** target repository
 with those two permissions, uses it for the fetch, the push and the PR, and revokes it at the end. Add a ruleset on each
 target repository that lets the App create only `factory/**` branches, and keep branch protection and required checks

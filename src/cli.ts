@@ -135,7 +135,11 @@ async function cmdRun(argv: string[]): Promise<number> {
   let agent: AgentRunner | null = null;
   let dockerAgent: DockerClaude | null = null;
   try {
-    credential = await githubCredential(registry, repo, { useGhCli: v['github-auth'] === 'gh' });
+    // Read access to checks and job logs is asked for only for a repository that has the CI wait switched on.
+    const extraPermissions: Record<string, 'read' | 'write'> = repo.ci.enabled ? { checks: 'read', statuses: 'read', actions: 'read' } : {};
+    const mint = (): Promise<GithubCredential | null> => githubCredential(registry, repo, { useGhCli: v['github-auth'] === 'gh', extraPermissions });
+    credential = await mint();
+    let mintedAt = Date.now();
     // The credential is sent only to the configured code host, never to another URL a registry entry may name.
     const hostPrefix = `${registry.github.gitUrl.replace(/\/$/, '')}/`;
     if (credential && remoteUrl(registry, repo).startsWith(hostPrefix)) auth = gitAuth(hostPrefix, credential.token);
@@ -147,6 +151,17 @@ async function cmdRun(argv: string[]): Promise<number> {
         agent = dockerAgent;
       } else agent = new HostClaude();
     }
+    const codeHost = credential ? new GitHub({ apiUrl: registry.github.apiUrl, token: credential.token }) : null;
+    // An installation token lasts an hour. A run that waits for CI can take longer.
+    const refreshAuth = async (): Promise<void> => {
+      if (credential?.kind !== 'github-app' || Date.now() - mintedAt < 45 * 60_000) return;
+      const old = credential;
+      credential = (await mint())!;
+      mintedAt = Date.now();
+      codeHost!.useToken(credential.token);
+      if (auth) Object.assign(auth, gitAuth(hostPrefix, credential.token));
+      await old.revoke().catch(() => undefined);
+    };
     let reporter: Reporter | null = null;
     if (jiraWrites) reporter = jiraReporter(jiraClientFromEnv(registry.jira), task.id, runId, registry.jira, log);
     else if (task.source === 'jira') log('Jira writes are off for this run');
@@ -175,7 +190,8 @@ async function cmdRun(argv: string[]): Promise<number> {
       {
         config,
         agent: agent ?? { run: async () => { throw new Error('no agent in a dry run'); } },
-        codeHost: credential ? new GitHub({ apiUrl: registry.github.apiUrl, token: credential.token }) : null,
+        codeHost,
+        refreshAuth,
         gitAuth: auth,
         reporter,
         log,

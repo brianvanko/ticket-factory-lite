@@ -18,6 +18,8 @@ export type RunStatus =
   | 'dry_run'
   | 'duplicate' // an open factory PR for this ticket already exists
   | 'verification_failed'
+  | 'ci_failed' // the draft PR is open, and its own pipeline is red
+  | 'ci_unverified' // the draft PR is open, and its pipeline gave no verdict
   | 'policy_violation'
   | 'timeout'
   | 'budget_exceeded'
@@ -61,6 +63,8 @@ export interface RunReport {
   base?: { branch: string; sha: string; selectedBecause: string; advancedTo?: string };
   branch?: string;
   pullRequest?: { url: string; number: number; base: string; draft: boolean };
+  /** What the pull request's own checks said about each commit the factory pushed. */
+  ci?: { sha: string; result: string; detail: string }[];
   rounds: RoundRecord[];
   repairAttempts: number;
   repairLimit: number;
@@ -273,6 +277,8 @@ const HEADLINE: Record<RunStatus, string> = {
   dry_run: 'Dry run: nothing was changed anywhere',
   duplicate: 'Stopped: an open factory pull request for this ticket already exists',
   verification_failed: 'Failed: mandatory verification did not pass, so no pull request was opened',
+  ci_failed: 'Failed: the pull request is open and its CI pipeline is failing',
+  ci_unverified: 'Unverified: the pull request is open and its CI pipeline gave no verdict',
   policy_violation: 'Stopped: the change broke a security policy, so no pull request was opened',
   timeout: 'Stopped: the run reached its time limit, so no pull request was opened',
   budget_exceeded: 'Stopped: the run reached its budget, so no pull request was opened',
@@ -302,6 +308,7 @@ export function renderReport(r: RunReport): string {
     `| Modes | agent: ${r.modes.agent}; verification: ${r.modes.verification}; model access: ${r.modes.modelAccess}${r.modes.localOnly ? '; local-only' : ''}${r.modes.dryRun ? '; dry run' : ''} |`,
     '',
   ];
+  if (r.ci?.length) out.push('## The pull request\'s CI', '', ...r.ci.map((c) => `- \`${short(c.sha)}\`: ${mark(c.result)}. ${esc(c.detail).slice(0, 300)}`), '');
   if (r.notes.length) out.push('## Notes', '', ...r.notes.map((n) => `- ${n}`), '');
   if (r.baseline && r.baseline.setup.length + r.baseline.checks.length > 0) {
     out.push('## The profile on the untouched base commit', '', ...checksTable([...r.baseline.setup, ...r.baseline.checks]), '');
@@ -349,6 +356,8 @@ export function renderTicketComment(r: RunReport): string {
     const all = [...round.setup, ...round.checks];
     if (all.length) lines.push(`Commands: ${all.filter((c) => c.status === 'passed').length} of ${all.length} passed.`);
   }
+  const ci = r.ci?.[r.ci.length - 1];
+  if (ci) lines.push(`Pipeline: ${mark(ci.result)}.`);
   lines.push(`Repair attempts: ${r.repairAttempts} of ${r.repairLimit}.`, `Artifacts: ${artifactsForOthers(r)}`);
   return lines.join('\n');
 }
