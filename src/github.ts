@@ -204,6 +204,18 @@ export class GitHub implements CodeHost {
     return this.api.paginate<T>(`/repos/${slug(repo)}/${path}`);
   }
 
+  /** When an issue's text was last edited, or null. Only GraphQL tells. A query, not a change. */
+  async issueEditedAt(repo: string, number: number): Promise<string | null> {
+    const [owner, name] = slug(repo).split('/');
+    const got = await this.api.request<{ data?: { repository?: { issue?: { lastEditedAt: string | null } | null } }; errors?: unknown }>('POST', '/graphql', {
+      query: 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){lastEditedAt}}}',
+      variables: { owner, name, number },
+    });
+    const issue = got.data?.repository?.issue;
+    if (got.errors || !issue) throw new Error(`could not read when issue ${number} was last edited`);
+    return issue.lastEditedAt;
+  }
+
   async openPrsWithPrefix(slug: string, prefix: string): Promise<PullRequest[]> {
     // The whole list, never the first page: a duplicate on page two is still a duplicate.
     const all = await this.api.paginate<GhPull>(`/repos/${slug}/pulls?state=open`);

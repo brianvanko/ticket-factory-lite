@@ -95,6 +95,40 @@ export async function reworkRequest(gh: GitHubReads, repo: RepoEntry, number: nu
   };
 }
 
+interface Issue {
+  number: number;
+  state: string;
+  title: string;
+  body: string | null;
+  html_url: string;
+  pull_request?: unknown;
+  labels: ({ name: string } | string)[];
+}
+
+/**
+ * A labelled issue as a task. The label is the approval: it must have been put there by someone with write access, and the
+ * text must not have changed since by someone who has none. Comments are not read.
+ */
+export async function issueTask(gh: GitHubReads & { issueEditedAt(slug: string, number: number): Promise<string | null> }, repo: RepoEntry, number: number): Promise<Task> {
+  const slug = repo.repository;
+  if (!repo.issues.enabled) throw new ConfigError(`GitHub Issues intake is not switched on for ${repo.key}`);
+  const label = repo.issues.label.toLowerCase();
+  const issue = await gh.read<Issue>(slug, `issues/${number}`);
+  if (!issue || issue.pull_request || issue.state !== 'open') throw new ConfigError(`${slug}#${number} is not an open issue`);
+  if (!issue.labels.some((l) => (typeof l === 'string' ? l : l.name).toLowerCase() === label)) throw new ConfigError(`${slug}#${number} does not carry the label ${repo.issues.label}`);
+  const events = await gh.readAll<{ event: string; created_at: string; actor: User | null; label?: { name: string } }>(slug, `issues/${number}/events`);
+  const labelled = events.filter((e) => e.event === 'labeled' && e.label?.name.toLowerCase() === label).pop();
+  // A bot with a label is an automation this factory knows nothing about: only a person's access can be checked.
+  if (!labelled || !(await hasWriteAccess(gh, slug, labelled.actor))) throw new ConfigError(`the label on ${slug}#${number} was not put there by a user with write access`);
+  const at = Date.parse(labelled.created_at);
+  const edited = await gh.issueEditedAt(slug, number);
+  const renamed = events.some((e) => e.event === 'renamed' && Date.parse(e.created_at) > at);
+  if (renamed || (edited !== null && Date.parse(edited) > at)) throw new ConfigError(`${slug}#${number} was edited after it was labelled. Read it again, then remove the label and add it back.`);
+  const body = (issue.body ?? '').replace(/\r\n/g, '\n').slice(0, MAX_TASK).trim();
+  const title = issue.title.trim().slice(0, 120);
+  return { id: `GH-${number}`, source: 'github-issue', title, description: body || title, acceptanceCriteria: extractCriteria(body), comments: [], fields: {}, url: issue.html_url };
+}
+
 /** Comments on the issue or pull request that asked. A comment that cannot be posted never fails a run. */
 export function githubReporter(gh: GitHubReads, slug: string, number: number, log: (m: string) => void): Reporter {
   const say = async (text: string): Promise<void> => {

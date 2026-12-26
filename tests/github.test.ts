@@ -57,7 +57,7 @@ describe('pull requests', () => {
     expect(sent).toMatchObject({ draft: true, base: 'main', head: 'factory/APP-1-abcde' });
     expect(JSON.stringify(sent)).not.toMatch(/ghp_abc|dana@example/);
     // There is no code path that merges, approves or marks ready. The only writes are a draft PR and a comment.
-    expect(Object.getOwnPropertyNames(GitHub.prototype).sort()).toEqual(['checkLog', 'comment', 'commitChecks', 'constructor', 'findPr', 'openDraftPr', 'openPrsWithPrefix', 'read', 'readAll', 'useToken']);
+    expect(Object.getOwnPropertyNames(GitHub.prototype).sort()).toEqual(['checkLog', 'comment', 'commitChecks', 'constructor', 'findPr', 'issueEditedAt', 'openDraftPr', 'openPrsWithPrefix', 'read', 'readAll', 'useToken']);
   });
 
   it('refuses a pull request that came back against another base', async () => {

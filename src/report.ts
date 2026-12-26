@@ -183,6 +183,7 @@ export function renderPrBody(r: RunReport): string {
   return [
     r.task.url ? `**[${r.task.id}](${r.task.url})** · ${r.task.title}` : `**${r.task.id}** · ${r.task.title}`,
     '',
+    ...(r.task.source === 'github-issue' ? [`Closes #${r.task.id.replace(/^GH-/, '')}`, ''] : []),
     '> Written by an AI agent and verified by Ticket Factory Lite. This is a draft: a person reviews and merges it, and the repository\'s own CI still decides.',
     '',
     '### At a glance',
