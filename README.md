@@ -390,6 +390,28 @@ a timeout ends as `ci_unverified`, not success.
 - A log is untrusted text, written partly by the change itself. It is bounded, redacted and labelled for the coder,
   which holds no credential.
 
+## Rework from a pull request comment
+
+A user with **write access** comments on an open factory pull request:
+
+```
+/factory rework also reject an empty basket
+```
+
+The factory reads that one comment (no others), checks the author's permission itself, reruns every gate on the whole
+change and adds a commit to the branch. It refuses forks, branches holding commits it did not make (including an "Update
+branch" merge), a comment it has already acted on, and more than `maxPerPr` reworks.
+
+Off until all three are done:
+
+1. In the registry: `rework: { enabled: true, maxPerPr: 3 }` on the repository.
+2. In the factory repository: the variable `FACTORY_ENABLE_REWORK=1`.
+3. In the target repository: copy [`examples/triggers/forward-to-factory.yml`](examples/triggers/forward-to-factory.yml)
+   and set up its token as the file describes. (Or run `factory rework --repo <key> --pr <n> --comment <id>` by hand.)
+
+The forwarder's token can start factory runs, and `Actions: write` also lets it cancel runs and delete artifacts in the
+factory repository. Keep it in a protected environment.
+
 ### Triggering from Jira Automation
 
 No webhook server is needed, and the factory does not watch Jira. A Jira Automation rule starts a run by sending one

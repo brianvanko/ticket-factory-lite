@@ -1,0 +1,32 @@
+# Optional. Copy to .github/workflows/ in a TARGET repository to let it start factory runs. Nothing runs until you do.
+# It only forwards numbers. The factory reads the comment itself and checks the author's write access.
+#
+# Set the variable FACTORY_REPO (owner/name) and the secret FACTORY_DISPATCH_TOKEN: a fine-grained token for the factory
+# repository only, with "Actions: read and write". Keep the secret in an environment named factory-dispatch that only
+# the default branch may use; otherwise anyone who can push a branch here can read it.
+name: forward-to-factory
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  forward:
+    # A cheap first filter, not the authorization.
+    if: >-
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/factory rework') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    environment: factory-dispatch
+    steps:
+      - name: Start the factory
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_DISPATCH_TOKEN }}
+          FACTORY_REPO: ${{ vars.FACTORY_REPO }}
+          TARGET: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          COMMENT: ${{ github.event.comment.id }}
+        run: gh workflow run factory.yml --repo "$FACTORY_REPO" -f repo="$TARGET" -f pr="$NUMBER" -f comment="$COMMENT"

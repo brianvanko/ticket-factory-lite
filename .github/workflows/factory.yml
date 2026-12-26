@@ -35,6 +35,14 @@ on:
         description: Resolve the task, repository and base branch only.
         type: boolean
         default: false
+      pr:
+        description: Rework. Number of an open factory pull request in the repository.
+        type: string
+        default: ""
+      comment:
+        description: Rework. Id of the "/factory rework" comment on that pull request.
+        type: string
+        default: ""
   repository_dispatch:
     types: [factory-run]
 
@@ -47,11 +55,13 @@ permissions:
 # One active run per Jira ticket. A second trigger for the same ticket waits; it then finds the open PR and stops.
 # Manual tasks never wait for each other.
 concurrency:
-  group: factory-${{ github.event.client_payload.issue_key || inputs.jira || github.run_id }}
+  group: factory-${{ github.event.client_payload.issue_key || inputs.jira || (inputs.pr && format('{0}#{1}', inputs.repo, inputs.pr)) || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   run:
+    # Rework is opt-in: without the variable nothing runs, whoever sends the request.
+    if: ${{ !inputs.pr || vars.FACTORY_ENABLE_REWORK == '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -61,6 +71,8 @@ jobs:
       IN_BASE: ${{ github.event.client_payload.base || inputs.base }}
       IN_TASK: ${{ inputs.task }}
       IN_DRY_RUN: ${{ inputs.dry_run }}
+      IN_PR: ${{ inputs.pr }}
+      IN_COMMENT: ${{ inputs.comment }}
       CLAUDE_CODE_VERSION: "2.1.330"
     steps:
       - name: Check out the factory
@@ -76,6 +88,11 @@ jobs:
           if [ -n "$IN_JIRA" ]; then ok "$IN_JIRA" '^[A-Z][A-Z0-9_]{0,30}-[0-9]{1,9}$' || { echo "That is not a Jira issue key."; exit 2; }; fi
           if [ -n "$IN_REPO" ]; then ok "$IN_REPO" '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$' || { echo "That is not a repository name."; exit 2; }; fi
           if [ -n "$IN_BASE" ]; then ok "$IN_BASE" '^[A-Za-z0-9._/-]{1,200}$' || { echo "That is not a branch name."; exit 2; }; fi
+          if [ -n "${IN_PR:-}" ]; then
+            ok "$IN_PR" '^[1-9][0-9]{0,11}$' && ok "${IN_COMMENT:-}" '^[1-9][0-9]{0,11}$' && [ -n "$IN_REPO" ] || { echo "Rework needs a repository, a pull request number and a comment id."; exit 2; }
+            echo "name=rework-${IN_PR}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "$IN_JIRA" ] && [ -z "$IN_TASK" ]; then echo "Give a Jira key or a task."; exit 2; fi
           if [ -z "$IN_JIRA" ] && [ -z "$IN_REPO" ]; then echo "A manual task needs a repository."; exit 2; fi
           # A name for the artifact, built from checked values only.
@@ -159,7 +176,8 @@ jobs:
         run: |
           set -uo pipefail
           args=(run --agent-mode "$FACTORY_AGENT_MODE" --verify-mode "$FACTORY_VERIFY_MODE" --artifacts artifacts/run)
-          if [ -n "$IN_JIRA" ]; then args+=(--jira "$IN_JIRA"); else printf '%s' "$IN_TASK" > "$RUNNER_TEMP/task.md"; args+=(--spec "$RUNNER_TEMP/task.md"); fi
+          if [ -n "${IN_PR:-}" ]; then args[0]=rework; args+=(--pr "$IN_PR" --comment "$IN_COMMENT")
+          elif [ -n "$IN_JIRA" ]; then args+=(--jira "$IN_JIRA"); else printf '%s' "$IN_TASK" > "$RUNNER_TEMP/task.md"; args+=(--spec "$RUNNER_TEMP/task.md"); fi
           if [ -n "$IN_REPO" ]; then args+=(--repo "$IN_REPO"); fi
           if [ -n "$IN_BASE" ]; then args+=(--base "$IN_BASE"); fi
           if [ "$IN_DRY_RUN" = "true" ]; then args+=(--dry-run); fi

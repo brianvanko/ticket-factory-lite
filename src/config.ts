@@ -8,7 +8,7 @@ import { matchesAny } from './util/glob.js';
 export interface Task {
   /** `PROJ-123` for Jira, `manual-<slug>` otherwise. Safe for branch names and folder names. */
   id: string;
-  source: 'manual' | 'jira';
+  source: 'manual' | 'jira' | 'github-issue' | 'github-pr';
   title: string;
   description: string;
   acceptanceCriteria: string[];
@@ -117,6 +117,8 @@ const RepoSchema = z.object({
     /** Check names that must all have passed. Empty: every check that reports on the commit. */
     required: z.array(z.string()).default([]),
   }).strict().prefault({}),
+  /** Rework an open factory pull request when a user with write access comments `/factory rework`. Off by default. */
+  rework: z.object({ enabled: z.boolean().default(false), maxPerPr: z.number().int().min(1).max(20).default(3) }).strict().prefault({}),
   /** Changes to the shared profile for this repository only. */
   overrides: z.record(z.string(), z.unknown()).default({}),
 }).strict();
