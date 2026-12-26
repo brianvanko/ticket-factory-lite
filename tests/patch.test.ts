@@ -2,9 +2,11 @@ import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:f
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { capturePatch, cloneAt, fetchBase } from '../src/git.js';
-import { DEFAULT_PROTECTED_PATHS, DEFAULT_TEST_PATHS, scriptDiffProblems, validatePatch, type PatchRules } from '../src/patch.js';
+import { parseProfile } from '../src/config.js';
+import { DEFAULT_PROTECTED_PATHS, DEFAULT_TEST_PATHS, rulesFor, scriptDiffProblems, validatePatch, type PatchRules } from '../src/patch.js';
+import { installSkills } from '../src/skills.js';
 import { DEFAULT_DEPENDENCY_PATHS } from '../src/util/dependency-files.js';
-import { cleanupTemps, makeRemote, tempDir } from './helpers.js';
+import { cleanupTemps, makeRemote, REPO_ROOT, tempDir } from './helpers.js';
 
 afterEach(cleanupTemps);
 
@@ -98,6 +100,50 @@ describe('patch validation', () => {
     expect((await judge(pkg((p) => ((p.dependencies.extra = '1.0.0'), (p.scripts.test = 'true'))), { allowDependencyChanges: true })).ok).toBe(false);
     expect(messages(await judge((ws) => write(ws, 'package-lock.json', '{}\n')))).toMatch(/dependency or lock file/);
     expect(scriptDiffProblems({ scripts: { a: 'x' } }, { scripts: { a: 'x' } })).toEqual([]);
+  });
+
+  it('refuses a new pre or post script of a script that exists or that the profile runs', async () => {
+    const add = (name: string) => (ws: string): void => {
+      const p = JSON.parse(FILES['package.json']) as { scripts: Record<string, string> };
+      p.scripts[name] = 'node scripts/x.js';
+      write(ws, 'package.json', JSON.stringify(p, null, 2));
+    };
+    for (const name of ['pretest', 'posttest', 'prelint', 'postlint', 'prestart']) expect(messages(await judge(add(name)))).toMatch(new RegExp(`the new ${name} script runs`));
+    const rules = rulesFor(parseProfile({ verification: ['npm run typecheck && npm run e2e'] }));
+    for (const name of ['pretypecheck', 'poste2e']) expect(messages(await judge(add(name), rules))).toMatch(new RegExp(`the new ${name} script runs`));
+    // A name that merely begins with those letters is an ordinary script.
+    expect((await judge(add('preview'))).ok).toBe(true);
+    // Added together, the hook and its script are no better.
+    expect(scriptDiffProblems({}, { scripts: { build: 'tsc', prebuild: 'node x.js' } })).toHaveLength(1);
+  });
+
+  it.each(['vite.config.ts', 'web/vite.config.mjs', 'vitest.config.mts', 'services/api/jest.config.json'])('refuses a new test runner configuration: %s', async (path) => {
+    const v = await judge((ws) => write(ws, path, '{ "passWithNoTests": true }\n'));
+    expect(messages(v)).toContain(`protected path`);
+  });
+
+  it.each(['CLAUDE.md', 'src/CLAUDE.md', 'claude.md', 'CLAUDE.local.md', 'src/deep/CLAUDE.local.md', '.claude/agents/r.md', 'src/.claude/settings.json', '.mcp.json', 'src/.mcp.json'])(
+    'agent instructions stay protected whatever the profile says: %s',
+    async (path) => {
+      const rules = rulesFor(parseProfile({ policy: { unprotectedPaths: [...DEFAULT_PROTECTED_PATHS, '**/CLAUDE.md', '**/CLAUDE.local.md', '**/.claude/**', '**/.mcp.json'] } }));
+      const v = await judge((ws) => write(ws, path, '{}\n'), rules);
+      expect(v.problems).toContainEqual(expect.objectContaining({ kind: 'policy', message: expect.stringContaining(`protected path`) }));
+    },
+  );
+
+  it('the skills the factory installs are not part of the change, so they do not trip that protection', async () => {
+    const remote = makeRemote(['main'], FILES);
+    const run = tempDir();
+    const baseGit = join(run, 'base.git');
+    const sha = await fetchBase(remote.url, 'main', baseGit);
+    const ws = join(run, 'ws');
+    await cloneAt(baseGit, sha, ws);
+    const skills = installSkills(REPO_ROOT, ['create-verification-skill'], ws);
+    expect(skills.installed).toEqual(['create-verification-skill']);
+    write(ws, 'src/app.js', 'export const a = 2;\n');
+    const v = await validatePatch(baseGit, sha, await capturePatch(baseGit, ws, sha, skills.excluded), rulesFor(parseProfile({})));
+    expect(v.files).toEqual([{ status: 'M', path: 'src/app.js' }]);
+    expect(v.ok).toBe(true);
   });
 
   it('treats symlinks, credentials and paths with control characters as security violations', async () => {

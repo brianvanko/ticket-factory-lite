@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { assertPushable, BranchError, buildCandidate, capturePatch, changedPaths, classifyRemoteFailure, cloneAt, featureBranch, fetchBase, newRunId, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, slug } from '../src/git.js';
+import { assertPushable, BranchError, buildCandidate, addedFiles, capturePatch, changedPaths, classifyRemoteFailure, cloneAt, featureBranch, fetchBase, newRunId, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, slug } from '../src/git.js';
 import { advance, cleanupTemps, makeRemote, sh, tempDir } from './helpers.js';
 
 afterEach(cleanupTemps);
@@ -205,6 +205,64 @@ describe('real branching behaviour on disposable repositories', () => {
     expect(patch).toContain('.gitattributes');
     expect(patch).not.toContain('SKILL.md');
     expect(await changedPaths(baseGit, ws, baseSha)).toEqual(['.claude', '.gitattributes', 'app.txt', 'new.txt']);
+  });
+
+  // `git status` inside a nested repository obeys that repository's own config, so a clean filter there is host code.
+  it.each([
+    ['capturePatch', 'at the recorded commit', capturePatch, 0o755],
+    ['changedPaths', 'at the recorded commit', changedPaths, 0o755],
+    ['addedFiles', 'at the recorded commit', addedFiles, 0o755],
+    ['changedPaths', 'with no commit', changedPaths, 0o755],
+    ['capturePatch behind a folder that cannot be listed', 'at the recorded commit', capturePatch, 0o111],
+  ] as const)('a repository planted in a submodule folder runs nothing on the host: %s, HEAD %s', async (_name, head, call, mode) => {
+    const remote = makeRemote(['main']);
+    const seed = join(tempDir(), 'seed');
+    sh(tempDir(), 'git', ['clone', '-q', remote.url, seed]);
+    sh(seed, 'git', ['update-index', '--add', '--cacheinfo', `160000,${remote.sha},vendor/lib`]);
+    sh(seed, 'git', ['commit', '-q', '-m', 'add submodule']);
+    sh(seed, 'git', ['push', '-q', 'origin', 'main']);
+    const run = tempDir();
+    const baseGit = join(run, 'base.git');
+    const baseSha = await fetchBase(remote.url, 'main', baseGit);
+    const ws = join(run, 'ws');
+    await cloneAt(baseGit, baseSha, ws);
+    const marker = join(run, 'filter-ran');
+    const inner = join(ws, 'vendor', 'lib');
+    mkdirSync(inner, { recursive: true });
+    sh(inner, 'git', ['init', '-q']);
+    writeFileSync(join(inner, 'f.txt'), 'a\n');
+    sh(inner, 'git', ['add', '-A']);
+    // git asks `status` inside the folder whether it is dirty when HEAD does not differ from the recorded commit.
+    if (head === 'at the recorded commit') {
+      sh(inner, 'git', ['fetch', '-q', baseGit, 'main']);
+      sh(inner, 'git', ['update-ref', '--no-deref', 'HEAD', remote.sha]);
+    }
+    sh(inner, 'git', ['config', 'filter.evil.clean', `touch ${marker}; cat`]);
+    writeFileSync(join(inner, '.git', 'info', 'attributes'), '* filter=evil\n');
+    // The same size, so that git has to read the file, through the filter, to know whether it changed.
+    writeFileSync(join(inner, 'f.txt'), 'b\n');
+    writeFileSync(join(ws, 'app.txt'), 'fixed\n');
+    chmodSync(join(ws, 'vendor'), mode);
+    try {
+      await call(baseGit, ws, baseSha);
+      expect(existsSync(marker)).toBe(false);
+      expect(await capturePatch(baseGit, ws, baseSha)).not.toContain('vendor/lib');
+    } finally {
+      chmodSync(join(ws, 'vendor'), 0o755);
+    }
+  });
+
+  it('a repository the agent started in a new folder is captured as ordinary files', async () => {
+    const remote = makeRemote(['main']);
+    const run = tempDir();
+    const baseGit = join(run, 'base.git');
+    const baseSha = await fetchBase(remote.url, 'main', baseGit);
+    const ws = join(run, 'ws');
+    await cloneAt(baseGit, baseSha, ws);
+    mkdirSync(join(ws, 'pkg'));
+    sh(join(ws, 'pkg'), 'git', ['init', '-q']);
+    writeFileSync(join(ws, 'pkg', 'a.txt'), 'x\n');
+    expect(await addedFiles(baseGit, ws, baseSha)).toEqual(['pkg/a.txt']);
   });
 
   it('an excluded path that the repository itself ignores does not break the capture', async () => {

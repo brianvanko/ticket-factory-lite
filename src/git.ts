@@ -1,7 +1,7 @@
 // Git operations of the trusted orchestrator. Parts adapted from ticket-factory src/util/git.ts, src/prset/push.ts and
 // src/sandbox/capture.ts (MIT). The force-with-lease push of the reference is not here: this file never forces.
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, readdirSync, rmSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 import { must, run } from './util/exec.js';
 import { redactEmails } from './util/pii.js';
@@ -178,6 +178,38 @@ export async function cloneAt(source: string, sha: string, dest: string, branch?
 }
 
 /**
+ * Deletes every `.git` below the top of the workspace. Where the base commit has a submodule, git runs `status` inside that
+ * folder, which obeys the config of a repository found there, so a clean filter the agent wrote would run on the host. No
+ * option of the outer git reliably stops this, so the nested repository goes before git looks. Call it before any git
+ * command that uses the workspace as its work tree. A folder that cannot be checked fails the run.
+ */
+function removeNestedGit(workspace: string): void {
+  const walk = (dir: Buffer, top: boolean): void => {
+    const under = (name: string | Buffer): Buffer => Buffer.concat([dir, Buffer.from('/'), Buffer.from(name)]);
+    let entries: Dirent<Buffer>[];
+    try {
+      // git reaches a path it knows through a folder that may be entered and not listed. Such a folder is opened up first.
+      const { mode } = lstatSync(dir);
+      if ((mode & 0o700) !== 0o700) chmodSync(dir, mode | 0o700);
+      // Names as bytes: a name that is not valid UTF-8 must still be found again.
+      // Asked for by name, so that the filesystem decides what counts as `.git` (`.GIT` does on a case-insensitive one).
+      if (!top && lstatSync(under('.git'), { throwIfNoEntry: false })) {
+        rmSync(under('.git').toString(), { recursive: true, force: true });
+        if (lstatSync(under('.git'), { throwIfNoEntry: false })) throw new Error('.git could not be removed');
+      }
+      entries = readdirSync(dir, { withFileTypes: true, encoding: 'buffer' });
+    } catch (err) {
+      throw new Error(`cannot check ${dir.toString()} for nested git repositories: ${String(err)}`);
+    }
+    for (const e of entries) {
+      // The workspace's own `.git` is never read and stays.
+      if (e.isDirectory() && !(top && e.name.toString().toLowerCase() === '.git')) walk(under(e.name), false);
+    }
+  };
+  walk(Buffer.from(workspace), true);
+}
+
+/**
  * The agent's work as a patch against the base commit. The workspace is untrusted, so its own `.git` folder is never read:
  * git runs with the orchestrator's bare base repository as the git directory and the workspace as the work tree, with a
  * throwaway index, no hooks and no configured filters. `exclude` lists paths the factory itself put there (skills).
@@ -197,6 +229,7 @@ export async function changedPaths(baseGit: string, workspace: string, baseSha: 
   const base = ['--git-dir', baseGit, '--work-tree', workspace, ...SAFE];
   const list = (out: string): string[] => out.split('\0').filter(Boolean).map((p) => p.replace(/\/$/, ''));
   try {
+    removeNestedGit(workspace);
     await git(workspace, [...base, 'read-tree', baseSha], env);
     const untracked = list(await git(workspace, [...base, 'ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z'], env));
     const modified = list(await git(workspace, [...base, 'diff', '--name-only', '--no-renames', '--no-ext-diff', '-z'], env));
@@ -219,6 +252,7 @@ async function captured(baseGit: string, workspace: string, baseSha: string, exc
   const env = { GIT_INDEX_FILE: index };
   const base = ['--git-dir', baseGit, '--work-tree', workspace, ...SAFE];
   try {
+    removeNestedGit(workspace);
     await git(workspace, [...base, 'read-tree', baseSha], env);
     // A path the repository's own .gitignore covers is never added, and git refuses a pathspec that names one, so those
     // are dropped from the exclusions. `literal` so that a glob character in a name excludes that path and nothing else.

@@ -161,6 +161,10 @@ The details are in `README.md` under "Security". In short:
 - A GitHub Actions job separates runs from each other. It does not separate the agent from secrets in its own
   job, which is why the workflow uses `docker` mode.
 
+Capturing the agent's work uses the trusted git directory, but git still enters a submodule folder of the work tree and
+obeys a repository it finds there. Every `.git` below the top of the workspace is therefore deleted before the first git
+command on it.
+
 ## 9. Phases
 
 1. This document.

@@ -71,6 +71,7 @@ infrastructure failed, `3` the change broke a security policy.
    alone. The factory keeps the files that fail on the base commit and never shows them to the coder.
 8. Runs Claude Code headless as the coder, with explicit tool permissions and no GitHub or Jira credential.
 9. Turns the agent's work into a patch and validates it: protected files, test policy, dependencies, symlinks, secrets.
+   Nested `.git` folders are deleted from the workspace first, submodule folders included.
 10. Builds a clean candidate (base commit + validated patch) and runs on it, itself:
    - **Deterministic verification**: every command of the repository's profile; the result is the exit code.
    - **Black-box verification**: starts the application, waits for readiness, runs journeys in a real browser
@@ -184,6 +185,8 @@ policy:
 ```
 
 Profiles are read from the factory repository, never from the target repository, so the agent cannot edit them.
+`policy.unprotectedPaths` takes entries off the built-in protected list. It cannot unprotect `CLAUDE.md`,
+`CLAUDE.local.md`, `.claude/**` or `.mcp.json`: the reviewer would read what the coder wrote there.
 
 ### Services: databases, caches and the like
 
@@ -478,8 +481,8 @@ dependency install scripts, test output, application responses, and the agent's 
 | Least-privilege GitHub access | A GitHub App token for one repository, `contents` and `pull_requests` only, revoked at the end |
 | Least-privilege Jira access | A Jira account with browse, comment and transition permission on the mapped projects |
 | Credential separation | The agent's environment is an allowlist: model access and nothing else. Git credentials travel only in the environment of the orchestrator's own git calls. Verification commands get an allowlisted environment plus the profile's synthetic values, and a profile value that looks like a real credential is refused. |
-| Protected verification policy | Profiles, journeys and hidden cases live outside the workspace. A change to CI, build, lint, type-check or test-runner configuration, to an existing `package.json` script, to dependencies, or a deleted test is refused before anything runs. |
-| The patch is data | The agent's work is captured without reading its `.git` folder (no hooks, no filters), validated, and re-applied to a clean clone. The verified commit object is what gets pushed. |
+| Protected verification policy | Profiles, journeys and hidden cases live outside the workspace. A change to CI, build, lint, type-check or test-runner configuration, to an existing `package.json` script, a new `pre` or `post` hook of a script, to dependencies, or a deleted test is refused before anything runs. So is a change to `CLAUDE.md`, `CLAUDE.local.md`, `.claude/**` or `.mcp.json` at any depth, which no profile can unprotect. |
+| The patch is data | The agent's work is captured without reading its `.git` folder (no hooks, no filters), after every nested `.git` is deleted (git would otherwise obey one inside a submodule folder), validated, and re-applied to a clean clone. The verified commit object is what gets pushed. |
 | Secret redaction | Added lines are screened for credentials (a hit ends the run). Logs, the report, the PR body and Jira comments are redacted, and the artifacts folder is redacted again before upload. |
 | Hidden acceptance | Counts and case numbers only reach logs, reports, the PR and the agent |
 | Limits | A turn limit and timeout per agent run, a timeout per command, a deadline for the whole run, an optional budget |
