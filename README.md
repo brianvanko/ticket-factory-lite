@@ -510,7 +510,14 @@ Use it on your own machine, on repositories and tickets you trust. In this mode 
   key and accepts only this run's random token for the Messages API, and a registry allowlist (`docker/egress/squid.conf`).
   The container never holds the model key, a GitHub token or a Jira token.
 - Verification commands, the application and the journey runner run in a second throwaway container that holds a copy
-  of the candidate and no mount. Hidden test files are copied in only after the container is taken off the network.
+  of the candidate and no mount. It has no capabilities and no route out; the registry allowlist is attached only while a
+  `setup` command runs, so verification, the application and the journeys are offline. A setup step that downloads from
+  anywhere but the npm and Python registries (browser binaries, native engines, a git dependency) therefore fails, as
+  does a verification command that needs the network. Hidden test files are copied in only after setup.
+- The model proxy refuses server-side tools, `mcp_servers` and URL sources, forwards only the beta values the pinned
+  Claude Code needs, and stops after `MAX_REQUESTS` (2000) requests. It does not count tokens or money.
+- The allowlist sees host names only, not what travels inside TLS: code holding its own registry credential can upload
+  through it (`npm publish`). See `docker/egress/squid.conf`.
 - The orchestrator, which holds the GitHub and Jira credentials, runs outside both containers.
 
 Also do the following, which no code here can do for you: restrict the GitHub App with a ruleset to `factory/**`; keep

@@ -146,7 +146,7 @@ export async function runOverlayGroups(bench: Bench, profile: Profile, groups: O
   if (!profile.testFiles) return all(null, 'the profile has no testFiles command, so hidden test files cannot be run');
   const timeoutMs = profile.commandTimeoutMinutes * 60_000;
   for (const command of profile.setup) {
-    const r = await bench.exec(command, { timeoutMs, signal });
+    const r = await bench.exec(command, { timeoutMs, signal, network: true });
     if (r.code !== 0) return all(null, r.timedOut ? 'setup timed out, so the hidden tests could not run' : 'setup failed, so the hidden tests could not run');
   }
   const isolated = await bench.cutNetwork();

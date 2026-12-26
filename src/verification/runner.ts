@@ -42,12 +42,12 @@ const tailOf = (file: string, lines = 60, chars = 6000): string => {
   }
 };
 
-export async function runCheck(bench: Bench, ctx: RunContext, c: { id: string; name: string; command: string; mandatory: boolean; timeoutMs: number; artifacts?: string[] }): Promise<Check> {
+export async function runCheck(bench: Bench, ctx: RunContext, c: { id: string; name: string; command: string; mandatory: boolean; timeoutMs: number; artifacts?: string[]; network?: boolean }): Promise<Check> {
   const log = join(ctx.rel, 'logs', `${c.id.replace(/[^a-z0-9]+/gi, '-')}.log`);
   const logFile = join(ctx.artifacts, log);
   let r;
   try {
-    r = await bench.exec(c.command, { timeoutMs: c.timeoutMs, logFile, signal: ctx.signal });
+    r = await bench.exec(c.command, { timeoutMs: c.timeoutMs, logFile, signal: ctx.signal, network: c.network });
   } catch (err) {
     return { id: c.id, name: c.name, command: c.command, mandatory: c.mandatory, status: 'could_not_run', exitCode: null, durationMs: 0, log, tail: '', artifacts: [], note: scrub(String(err instanceof Error ? err.message : err)).slice(0, 300) };
   }
@@ -66,7 +66,7 @@ export async function runCheck(bench: Bench, ctx: RunContext, c: { id: string; n
 export async function runSetup(bench: Bench, profile: Profile, ctx: RunContext): Promise<Check[]> {
   const out: Check[] = [];
   for (const [i, command] of profile.setup.entries()) {
-    const check = await runCheck(bench, ctx, { id: `setup:${i + 1}`, name: command, command, mandatory: true, timeoutMs: profile.commandTimeoutMinutes * 60_000 });
+    const check = await runCheck(bench, ctx, { id: `setup:${i + 1}`, name: command, command, mandatory: true, timeoutMs: profile.commandTimeoutMinutes * 60_000, network: true });
     out.push(check);
     if (check.status !== 'passed') break;
   }
