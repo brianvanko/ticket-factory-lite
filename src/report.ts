@@ -27,7 +27,7 @@ export type RunStatus =
 export const isSuccess = (s: RunStatus): boolean => s === 'succeeded' || s === 'verified_local' || s === 'dry_run' || s === 'duplicate';
 
 export interface GateSummary {
-  name: 'policy' | 'setup' | 'deterministic' | 'blackbox' | 'acceptance' | 'review';
+  name: 'policy' | 'scan' | 'setup' | 'deterministic' | 'blackbox' | 'acceptance' | 'review';
   status: 'passed' | 'failed' | 'could_not_run' | 'not_run' | 'not_configured';
   detail: string;
 }

@@ -22,6 +22,7 @@ import { interpolate, ServiceSet, serviceVarNames } from './verification/service
 import { judgeBlackbox, runJourneySet, startApp, type AppState, type JourneySetResult } from './verification/browser.js';
 import { reviewFeedback, runReview } from './verification/reviewer.js';
 import { mandatoryFailures, runSetup, runVerification, type Check } from './verification/runner.js';
+import { dockerScan, newFindings, scanTree, type Finding, type ScannerName, type ScanRunner } from './verification/scanners.js';
 import { createRunDir, removeRunDir } from './workspace.js';
 
 export interface RunOptions {
@@ -64,6 +65,8 @@ export interface Deps {
   log?: (message: string) => void;
   makeBench?: (dir: string, profile: Profile) => Bench;
   runId?: string;
+  /** Runs a scanner container. Tests replace it. */
+  scan?: ScanRunner;
 }
 
 /** Up to four pictures from the visible browser journeys of a round: the last step of each. Never from a hidden case. */
@@ -348,6 +351,26 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     const acc = acceptanceDirs(acceptanceRoot(), repo.key, task.id);
     const model = opts.model ?? registry.agent.model;
     let feedback = '';
+    const scanners = (['gitleaks', 'osv'] as const).filter((s) => profile.scanners[s]);
+    // What the base commit already has, scanned once per run.
+    const baseFindings = new Map<ScannerName, Finding[]>();
+    const scanChange = async (candidate: string): Promise<{ found: Finding[]; secret: boolean }> => {
+      const found: Finding[] = [];
+      let secret = false;
+      for (const s of scanners) {
+        let before = baseFindings.get(s);
+        if (!before) {
+          const dir = join(runDir!, 'scan-base');
+          await cloneAt(baseGit, baseSha, dir);
+          before = await scanTree(s, dir, deps.scan ?? dockerScan, deadline.signal);
+          baseFindings.set(s, before);
+        }
+        const fresh = newFindings(before, await scanTree(s, candidate, deps.scan ?? dockerScan, deadline.signal));
+        if (s === 'gitleaks' && fresh.length > 0) secret = true;
+        found.push(...fresh);
+      }
+      return { found, secret };
+    };
 
     // Before any code: a plan, and the checks the result will be judged by. Each is written by its own agent run. The
     // coder is given the plan. It is never given the checks.
@@ -423,7 +446,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       report.rounds.push(round);
       const gate = (name: GateSummary['name'], status: GateSummary['status'], detail: string): void => void round.gates.push({ name, status, detail });
       const later = (from: GateSummary['name']): void => {
-        const order: GateSummary['name'][] = ['policy', 'setup', 'deterministic', 'blackbox', 'acceptance', 'review'];
+        const order: GateSummary['name'][] = ['policy', ...(scanners.length ? ['scan' as const] : []), 'setup', 'deterministic', 'blackbox', 'acceptance', 'review'];
         for (const g of order.slice(order.indexOf(from) + 1)) gate(g, 'not_run', 'an earlier gate did not pass in this round');
       };
 
@@ -457,13 +480,43 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
         continue;
       }
       gate('policy', 'passed', `${verdict.files.length} file(s) changed; no protected file, dependency or test policy was broken`);
-      patchText = verdict.canonicalPatch;
+      patchText = scanners.includes('gitleaks') ? undefined : verdict.canonicalPatch;
 
       // The candidate is the base commit plus the validated patch, in a fresh clone. Verification never runs in the
       // agent's own folder, so nothing the agent left outside the patch can affect a result.
       const candidate = join(runDir, `candidate-${n}`);
       const sha = await buildCandidate({ baseGit, baseSha, patch: verdict.canonicalPatch, dest: candidate, branch, message: `${task.id}: ${task.title}`.slice(0, 200) });
       round.candidateSha = sha;
+
+      // Scans read the candidate without running it, so they come first.
+      if (scanners.length > 0) {
+        log(`round ${n}: scanning the change (${scanners.join(', ')})`);
+        let scanned: Awaited<ReturnType<typeof scanChange>> | null = null;
+        let problem = '';
+        for (let attempt = 0; attempt < 2 && !scanned && !deadline.signal.aborted; attempt++) {
+          try {
+            scanned = await scanChange(candidate);
+          } catch (err) {
+            problem = text(err);
+          }
+        }
+        if (deadline.signal.aborted) break;
+        if (!scanned) {
+          gate('scan', 'could_not_run', problem);
+          later('scan');
+          finish('infra_error', `The change could not be scanned, twice: ${problem}. No repair was attempted.`);
+          return await done();
+        }
+        if (scanned.found.length > 0) {
+          const list = scanned.found.slice(0, 20).map((x) => x.text);
+          gate('scan', 'failed', `${scanned.found.length} new finding(s): ${list.join('; ')}`);
+          later('scan');
+          feedback = ['Scanners found problems that your change introduced. Remove each one (for a secret: take the value out of the code; for a vulnerable package: use a version without the advisory, or do without it):', ...list.map((l) => `- ${l}`)].join('\n');
+          continue;
+        }
+        gate('scan', 'passed', `${scanners.join(', ')}: nothing the base commit did not already have`);
+        patchText = verdict.canonicalPatch;
+      }
 
       // Every gate that runs the candidate. `infra` says why a gate could not be judged for a reason no coder can repair.
       const verify = async (dir: string, rel: string, suffix: string): Promise<{ failedAt: GateSummary['name'] | null; parts: string[]; infra: string | null }> => {

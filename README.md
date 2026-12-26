@@ -189,6 +189,23 @@ Profiles are read from the factory repository, never from the target repository,
 `policy.unprotectedPaths` takes entries off the built-in protected list. It cannot unprotect `CLAUDE.md`,
 `CLAUDE.local.md`, `.claude/**` or `.mcp.json`: the reviewer would read what the coder wrote there.
 
+### Secret and dependency scans
+
+```yaml
+scanners: { gitleaks: true, osv: true }   # off by default; needs Docker in both verification modes
+```
+
+[Gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1 and [OSV-Scanner](https://github.com/google/osv-scanner) 2.8.1
+run from images pinned by digest (`src/verification/scanners.ts`), on a copy of the base commit and of each candidate.
+Only what the change adds fails the gate; a finding goes back to the coder as a repair. A scanner that cannot run fails
+the run.
+
+- The repository cannot silence them: `.gitleaks.toml`, `.gitleaksignore`, `osv-scanner.toml` and `gitleaks:allow`
+  comments are ignored. A false positive therefore needs a person to make that change.
+- Gitleaks has no network. OSV-Scanner sends package names and versions from the repository to `api.osv.dev`. It reads
+  lock files and manifests as written; transitive dependencies of a manifest without a lock file are not resolved.
+- A new advisory against a package the base already has is not "new". This gate is not an audit of the repository.
+
 ### Services: databases, caches and the like
 
 An application that needs a database to be tested says so in its profile. The factory starts each service as a
