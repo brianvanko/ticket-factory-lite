@@ -3,7 +3,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Profile } from './config.js';
+import { profileCommands, type Profile } from './config.js';
 import { applyPatch, cloneAt, git } from './git.js';
 import { DEFAULT_DEPENDENCY_PATHS } from './util/dependency-files.js';
 import { matchesAny } from './util/glob.js';
@@ -16,12 +16,20 @@ import { screenAddedLines, secretRejection } from './util/secret-screen.js';
 export const DEFAULT_PROTECTED_PATHS: string[] = [
   '.github/**', '.gitlab-ci.yml', '.gitlab/**', '.circleci/**', '.harness/**', '**/Jenkinsfile', 'azure-pipelines.yml', 'bitbucket-pipelines.yml',
   '**/Dockerfile', '**/Dockerfile.*', '**/*.Dockerfile', '**/docker-compose*.yml', '**/docker-compose*.yaml', '**/compose.yml', '**/compose.yaml',
-  '.claude/**', 'CLAUDE.md', 'AGENTS.md', '.husky/**', '.git*', '**/.gitattributes', 'CODEOWNERS', '.github/CODEOWNERS',
+  'AGENTS.md', '.husky/**', '.git*', '**/.gitattributes', 'CODEOWNERS', '.github/CODEOWNERS',
   '**/.eslintrc*', '**/eslint.config.*', '**/.prettierrc*', '**/biome.json', '**/tsconfig*.json',
-  '**/vitest.config.*', '**/vitest.workspace.*', '**/jest.config.*', '**/playwright.config.*', '**/cypress.config.*', '**/.mocharc*', '**/karma.conf.*',
+  '**/vitest.config.*', '**/vitest.workspace.*', '**/vite.config.*', '**/jest.config.*', '**/playwright.config.*', '**/cypress.config.*', '**/.mocharc*', '**/karma.conf.*',
   '**/pytest.ini', '**/tox.ini', '**/conftest.py', '**/.nycrc*', '**/.c8rc*', '**/codecov.yml', '**/sonar-project.properties',
   '**/.env', '**/.env.*', '**/.npmrc', '**/Makefile',
 ];
+
+/**
+ * Files Claude Code takes instructions, settings or servers from. The reviewer reads the candidate, so a coder that could
+ * write one would be instructing its own judge. A profile cannot take these off the protected list, and their names are
+ * matched whatever their letter case, as a case-insensitive filesystem would read them.
+ */
+const AGENT_PATHS = ['**/CLAUDE.md', '**/CLAUDE.local.md', '**/.claude', '**/.claude/**', '**/.mcp.json'];
+const isAgentPath = (path: string): boolean => matchesAny(path.toLowerCase(), AGENT_PATHS.map((g) => g.toLowerCase()));
 
 export const DEFAULT_TEST_PATHS: string[] = ['**/*.test.*', '**/*.spec.*', '**/__tests__/**', 'test/**', 'tests/**', 'e2e/**', '**/test_*.py', '**/*_test.go', '**/*_test.py'];
 
@@ -34,14 +42,25 @@ export interface PatchRules {
   allowDependencyChanges: boolean;
   testPaths: string[];
   testChanges: 'allow' | 'add-only' | 'none';
+  /** `package.json` scripts the profile runs, whose `pre` and `post` hooks may not be added. */
+  runScripts?: string[];
 }
+
+/** The script names in commands such as `npm test` or `pnpm run build`. */
+function scriptNames(commands: string[]): string[] {
+  return commands.flatMap((c) => [...c.matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:-\S+\s+)*(?:(?:run|run-script)\s+(?:-\S+\s+)*)?([\w:.-]+)/g)].map((m) => m[1]!));
+}
+
+/** Names npm runs without the manifest naming them, so their hooks run too. */
+const BUILTIN_SCRIPTS = ['test', 'start', 'stop', 'restart', 'version'];
 
 export function rulesFor(profile: Profile, over: { allowDependencyChanges?: boolean; testChanges?: PatchRules['testChanges'] } = {}): PatchRules {
   const p = profile.policy;
   return {
     maxBytes: p.maxPatchBytes,
     maxFiles: p.maxFiles,
-    protectedPaths: [...DEFAULT_PROTECTED_PATHS.filter((g) => !p.unprotectedPaths.includes(g)), ...p.protectedPaths],
+    protectedPaths: [...DEFAULT_PROTECTED_PATHS.filter((g) => !p.unprotectedPaths.includes(g)), ...p.protectedPaths, ...AGENT_PATHS],
+    runScripts: scriptNames([...profile.setup, ...profileCommands(profile).map((c) => c.run), profile.start ?? '', profile.testFiles ?? '']),
     allowedPaths: p.allowedPaths,
     dependencyPaths: DEFAULT_DEPENDENCY_PATHS,
     allowDependencyChanges: over.allowDependencyChanges ?? p.allowDependencyChanges,
@@ -79,21 +98,24 @@ const RISKY_SCRIPT = /\b(curl|wget|nc|ncat|ssh|scp|ftp|telnet)\b|https?:\/\/|\|\
 /**
  * The scripts that differ between two manifests, and why each change is refused. Verification runs these scripts, so a changed
  * script is a changed gate: only an added script that is plain is accepted, and an existing one may not be edited or removed.
+ * A new `pre` or `post` hook of a script that exists or is run changes that gate without touching it, and is refused too.
  */
-export function scriptDiffProblems(before: Record<string, unknown>, after: Record<string, unknown>): string[] {
+export function scriptDiffProblems(before: Record<string, unknown>, after: Record<string, unknown>, runScripts: string[] = []): string[] {
   const b = (before.scripts && typeof before.scripts === 'object' ? before.scripts : {}) as Record<string, unknown>;
   const a = (after.scripts && typeof after.scripts === 'object' ? after.scripts : {}) as Record<string, unknown>;
   const problems: string[] = [];
+  const run = new Set([...BUILTIN_SCRIPTS, ...runScripts, ...Object.keys(b), ...Object.keys(a)]);
   for (const name of new Set([...Object.keys(b), ...Object.keys(a)])) {
     if (JSON.stringify(b[name]) === JSON.stringify(a[name])) continue;
     if (LIFECYCLE_SCRIPTS.has(name)) problems.push(`the ${name} script runs by itself at install or publish time`);
     else if (name in b) problems.push(`the existing ${name} script was ${name in a ? 'changed' : 'removed'}; verification may run it, so only a person changes it`);
+    else if (/^(pre|post)/.test(name) && run.has(name.replace(/^(pre|post)/, ''))) problems.push(`the new ${name} script runs by itself around ${name.replace(/^(pre|post)/, '')}, which verification may run`);
     else if (typeof a[name] !== 'string' || RISKY_SCRIPT.test(a[name] as string)) problems.push(`the new ${name} script fetches from the network, pipes into a shell or runs an unpinned package`);
   }
   return problems;
 }
 
-async function manifestProblems(work: string, baseSha: string, path: string, allowDependencies: boolean): Promise<string[]> {
+async function manifestProblems(work: string, baseSha: string, path: string, allowDependencies: boolean, runScripts?: string[]): Promise<string[]> {
   const read = async (ref: string): Promise<Record<string, unknown> | null> => {
     try {
       return JSON.parse(await git(work, ['show', ref])) as Record<string, unknown>;
@@ -104,11 +126,11 @@ async function manifestProblems(work: string, baseSha: string, path: string, all
   const before = await read(`${baseSha}:${path}`);
   const after = await read(`:${path}`);
   if (!after) return ['the file is not valid JSON'];
-  if (!before) return allowDependencies ? scriptDiffProblems({}, after) : ['a new package.json is a dependency change'];
+  if (!before) return allowDependencies ? scriptDiffProblems({}, after, runScripts) : ['a new package.json is a dependency change'];
   const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
   const other = [...keys].filter((k) => k !== 'scripts' && JSON.stringify(before[k]) !== JSON.stringify(after[k]));
   const blocked = allowDependencies ? other.filter((k) => !DEPENDENCY_FIELDS.has(k)) : other;
-  const problems = scriptDiffProblems(before, after);
+  const problems = scriptDiffProblems(before, after, runScripts);
   if (blocked.length > 0) problems.unshift(`it changes ${blocked.join(', ')}${allowDependencies ? ', which is not a dependency field' : '; dependency changes are not allowed for this run'}`);
   return problems;
 }
@@ -149,12 +171,12 @@ export async function validatePatch(source: string, baseSha: string, patch: stri
       if (newMode === '120000') sec(`symlinks are not allowed: ${path}`);
       if (newMode === '160000') sec(`submodules are not allowed: ${path}`);
       if (newMode === '100755' && oldMode !== '100755' && !/(^|\/)(scripts|bin)\//.test(path)) pol(`the change makes a file executable outside scripts/ and bin/: ${path}`);
-      if (matchesAny(path, rules.protectedPaths)) pol(`protected path (CI, build, test or quality configuration): ${path}. Undo this change.`);
+      if (matchesAny(path, rules.protectedPaths) || isAgentPath(path)) pol(`protected path (CI, build, test, quality or agent configuration): ${path}. Undo this change.`);
       if (!matchesAny(path, rules.allowedPaths)) pol(`path is outside the allowed scope: ${path}`);
 
       const isManifest = path === 'package.json' || path.endsWith('/package.json');
       if (isManifest && status !== 'D') {
-        const why = await manifestProblems(work, baseSha, path, rules.allowDependencyChanges);
+        const why = await manifestProblems(work, baseSha, path, rules.allowDependencyChanges, rules.runScripts);
         if (why.length > 0) pol(`${path}: ${why.join('; ')}`);
       } else if (!rules.allowDependencyChanges && matchesAny(path, rules.dependencyPaths)) {
         pol(`dependency or lock file (dependency changes are not allowed for this run): ${path}`);
