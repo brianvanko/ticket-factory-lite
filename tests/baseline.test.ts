@@ -74,7 +74,7 @@ describe('the check of the profile on the untouched base commit', () => {
   });
 
   it('the acceptance author reuses the same clean copy of the base', async () => {
-    const files = { 'app.txt': 'hi\n', 'run-tests.sh': 'for f in "$@"; do sh "$f" || exit 1; echo "ran $f"; done\n', 'tests/existing.sh': 'true\n' };
+    const files = { 'app.txt': 'hi\n', 'run-tests.sh': 'for f in "$@"; do sh "$f" || { echo "not ok 1 - check"; exit 1; }; echo "ran $f"; done\n', 'tests/existing.sh': 'true\n' };
     const remote = makeRemote(['main'], files);
     const agent = new FakeAgent((cwd) => writeFileSync(join(cwd, 'app.txt'), 'hello\n'), undefined, { author: (cwd) => writeFileSync(join(cwd, 'tests', 'says_hello.acceptance.sh'), 'grep -q hello app.txt\n') });
     const config = makeFactory(remote.url, { profile: 'verification:\n  - test -f app.txt\ntestFiles: sh run-tests.sh\npolicy: { testPaths: ["tests/**"] }\n', registryExtra: ON });

@@ -57,7 +57,7 @@ const ProfileSchema = z.object({
   /** Where journeys send requests. Default: the origin of `readiness.url`. */
   baseUrl: z.string().url().optional(),
   /** Synthetic values only. A name or value that looks like a real credential is refused. */
-  env: z.record(z.string()).default({}),
+  env: z.record(z.string(), z.string()).default({}),
   api: z.object({ openapi: z.string() }).strict().optional(),
   /**
    * Databases, caches and the like that the commands and the application need. Each is started as a throwaway container
@@ -66,14 +66,14 @@ const ProfileSchema = z.object({
   services: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/, 'service names are lower-case letters, digits and dashes'), z.object({
     image: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/, 'not an image name'),
     port: z.number().int().min(1).max(65535),
-    env: z.record(z.string()).default({}),
+    env: z.record(z.string(), z.string()).default({}),
     command: z.string().optional(),
-    ready: z.object({ command: z.string().optional(), timeoutSeconds: z.number().positive().default(90) }).strict().default({}),
+    ready: z.object({ command: z.string().optional(), timeoutSeconds: z.number().positive().default(90) }).strict().prefault({}),
     memory: z.string().default('1g'),
   }).strict()).default({}),
-  blackbox: z.object({ required: z.boolean().default(false) }).strict().default({}),
-  acceptance: z.object({ required: z.boolean().default(false) }).strict().default({}),
-  review: z.object({ required: z.boolean().default(true) }).strict().default({}),
+  blackbox: z.object({ required: z.boolean().default(false) }).strict().prefault({}),
+  acceptance: z.object({ required: z.boolean().default(false) }).strict().prefault({}),
+  review: z.object({ required: z.boolean().default(true) }).strict().prefault({}),
   commandTimeoutMinutes: z.number().positive().default(20),
   policy: z.object({
     /** Extra protected paths, added to the built-in list. */
@@ -87,7 +87,7 @@ const ProfileSchema = z.object({
     allowDependencyChanges: z.boolean().default(false),
     maxPatchBytes: z.number().positive().default(1_000_000),
     maxFiles: z.number().positive().default(60),
-  }).strict().default({}),
+  }).strict().prefault({}),
 }).strict();
 export type Profile = z.infer<typeof ProfileSchema>;
 export type ProfileCommand = { name: string; run: string; mandatory: boolean; timeoutMinutes?: number; artifacts: string[] };
@@ -103,13 +103,13 @@ const RepoSchema = z.object({
   /** Branches an explicit `--base` may name. Globs. */
   allowedBaseBranches: z.array(z.string()).default(['main', 'develop']),
   /** Changes to the shared profile for this repository only. */
-  overrides: z.record(z.unknown()).default({}),
+  overrides: z.record(z.string(), z.unknown()).default({}),
 }).strict();
 export type RepoEntry = z.infer<typeof RepoSchema> & { key: string };
 
 const RegistrySchema = z.object({
   organization: z.string(),
-  github: z.object({ apiUrl: z.string().url().default('https://api.github.com'), gitUrl: z.string().url().default('https://github.com') }).strict().default({}),
+  github: z.object({ apiUrl: z.string().url().default('https://api.github.com'), gitUrl: z.string().url().default('https://github.com') }).strict().prefault({}),
   agent: z.object({
     mode: z.enum(['host', 'docker']).default('host'),
     model: z.string().default('sonnet'),
@@ -128,8 +128,8 @@ const RegistrySchema = z.object({
     image: z.string().default('tfl-agent:1'),
     /** Registries the agent container may reach in `docker` mode are listed in docker/egress/squid.conf. */
     memory: z.string().default('4g'),
-  }).strict().default({}),
-  verification: z.object({ mode: z.enum(['host', 'docker']).default('host'), image: z.string().default('tfl-verify:1'), memory: z.string().default('4g') }).strict().default({}),
+  }).strict().prefault({}),
+  verification: z.object({ mode: z.enum(['host', 'docker']).default('host'), image: z.string().default('tfl-verify:1'), memory: z.string().default('4g') }).strict().prefault({}),
   limits: z.object({
     repairAttempts: z.number().int().min(0).default(3),
     timeoutMinutes: z.number().positive().default(90),
@@ -139,7 +139,7 @@ const RegistrySchema = z.object({
      * start or a standing journey fails there, the run stops: no change could pass, so nothing is spent finding that out.
      */
     baseline: z.boolean().default(true),
-  }).strict().default({}),
+  }).strict().prefault({}),
   jira: z.object({
     baseUrl: z.string().url().optional(),
     /** Custom field id that names the repository (a registry key or `owner/name`). */
@@ -148,14 +148,14 @@ const RegistrySchema = z.object({
     repositoryLabelPrefix: z.string().default('factory-'),
     acceptanceCriteriaField: z.string().optional(),
     /** Other custom fields to read: field id to the name shown to the agent. */
-    customFields: z.record(z.string()).default({}),
+    customFields: z.record(z.string(), z.string()).default({}),
     maxComments: z.number().int().min(0).default(10),
     report: z.object({
       enabled: z.boolean().default(false),
       /** Transition names, looked up on the issue at run time. Leave one out to keep the status as it is. */
-      transitions: z.object({ started: z.string().optional(), succeeded: z.string().optional(), failed: z.string().optional() }).strict().default({}),
-    }).strict().default({}),
-  }).strict().default({}),
+      transitions: z.object({ started: z.string().optional(), succeeded: z.string().optional(), failed: z.string().optional() }).strict().prefault({}),
+    }).strict().prefault({}),
+  }).strict().prefault({}),
   repositories: z.record(z.string().regex(/^[a-z0-9][a-z0-9._-]*$/, 'repository keys are lower-case letters, digits, dot, dash, underscore'), RepoSchema),
 }).strict();
 export type Registry = z.infer<typeof RegistrySchema>;
@@ -166,7 +166,8 @@ export interface FactoryConfig {
   registry: Registry;
 }
 
-const describe = (err: z.ZodError): string => err.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
+// A refused record key carries its own explanation one level down.
+const describe = (err: z.ZodError): string => err.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.code === 'invalid_key' ? i.issues.map((k) => k.message).join(', ') : i.message}`).join('; ');
 
 export function loadConfig(file?: string): FactoryConfig {
   const path = resolve(file ?? process.env.FACTORY_CONFIG ?? 'repositories.yaml');

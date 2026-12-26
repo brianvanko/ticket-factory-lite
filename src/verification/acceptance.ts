@@ -9,7 +9,7 @@
 // What leaves this file is counts and case numbers only. No case text, file name or failure message reaches a log, the
 // report, the PR or the agent's feedback.
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { Profile } from '../config.js';
 import { shq } from '../util/exec.js';
 import type { Bench } from './bench.js';
@@ -119,6 +119,8 @@ export interface OverlayOutcome {
   detail: string;
   /** False when the tests ran with the network still attached (the host bench cannot cut it). */
   isolated: boolean;
+  /** The tests started and did not finish. Unlike other ways of not running, the change itself can cause this. */
+  timedOut?: boolean;
   /** Set for a check an agent wrote from the task: what it checks, in plain words. */
   title?: string;
 }
@@ -127,6 +129,46 @@ export interface OverlayOutcome {
 export interface OverlayGroup {
   dirs: string[];
   title?: string;
+}
+
+const DATA_FILE = /\.(json5?|jsonc|ya?ml|toml|ini|txt|md|csv|tsv|xml|html?|css|svg|png|jpe?g|gif|webp|pdf|bin|snap|sql|graphql|env|lock)$/i;
+const SUPPORT_DIR = /(^|\/)(fixtures|__fixtures__|__mocks__|__snapshots__|testdata)\//;
+const TEST_NAME: Partial<Record<NonNullable<TestRunner>, RegExp>> = {
+  vitest: /\.(test|spec)\.[cm]?[jt]sx?$/,
+  jest: /(\.(test|spec)\.[cm]?[jt]sx?$)|((^|\/)__tests__\/.*\.[cm]?[jt]sx?$)/,
+  pytest: /(^|\/)(test_[^/]*|[^/]*_test)\.py$/,
+  'node-test': /([._-]test|(^|\/)test-[^/]*)\.[cm]?[jt]sx?$/,
+};
+
+/**
+ * Which files of a hidden overlay are named to the test command. The others (fixtures, helpers) are only laid into the
+ * checkout. Where no file follows the runner's naming convention, every file that is not plainly data is taken for a test,
+ * so a repository with its own convention loses none.
+ */
+export function testFilesOf<T extends { rel: string }>(files: T[], runner: TestRunner): T[] {
+  const code = files.filter((f) => !DATA_FILE.test(f.rel) && !SUPPORT_DIR.test(f.rel));
+  // `go test` compiles only the files it is given, so helper sources are named too.
+  const convention = runner ? TEST_NAME[runner] : undefined;
+  const named = convention ? code.filter((f) => convention.test(f.rel)) : [];
+  return named.length > 0 ? named : code;
+}
+
+/**
+ * Did the output show a test that ran and failed? A non-zero exit alone does not: a helper module, a syntax error or a
+ * missing import also ends that way. For a runner the factory does not know, any of the known result formats counts.
+ */
+export function reportedFailedTest(rawOutput: string, file: string, runner: TestRunner): boolean {
+  const out = rawOutput.replace(ANSI, '');
+  const patterns: Record<NonNullable<TestRunner>, () => boolean> = {
+    vitest: () => /^\s*Tests\s+[1-9]\d* failed/m.test(out),
+    jest: () => /^\s*Tests:\s+[1-9]\d* failed/m.test(out),
+    pytest: () => /\b[1-9]\d* failed\b/.test(out),
+    gotest: () => /^\s*--- FAIL: /m.test(out),
+    // node --test reports a file that cannot be loaded as one failed "test" named after the file. That one does not count.
+    'node-test': () => [...out.matchAll(/^\s*(?:not ok \d+ -|✖)\s+(.+?)(?:\s+\([\d.]+m?s\))?\s*$/gm)].some((m) => m[1] !== 'failing tests:' && !m[1]!.endsWith(basename(file))),
+  };
+  if (runner) return patterns[runner]();
+  return Object.values(patterns).some((p) => p()) || /^\s*[1-9]\d* failing\b/m.test(out);
 }
 
 /**
@@ -162,14 +204,21 @@ export async function runOverlayGroups(bench: Bench, profile: Profile, groups: O
         files.push({ rel, source: readFileSync(join(dir, rel), 'utf8') });
       }
     }
-    staged.push(files);
+    staged.push(testFilesOf(files, runner));
   }
   const out: OverlayOutcome[] = [];
   for (const [i, files] of staged.entries()) {
     const title = groups[i]!.title;
     const done = (passed: boolean | null, detail: string): void => void out.push({ passed, detail, isolated, ...(title ? { title } : {}) });
+    if (files.length === 0) {
+      done(null, 'the hidden overlay holds no test file');
+      continue;
+    }
     const run = await bench.exec(`${profile.testFiles}${verbosity} ${files.map((f) => shq(f.rel)).join(' ')}`, { timeoutMs, signal });
-    if (run.timedOut || run.aborted) done(null, 'the hidden tests timed out, so they say nothing about the change');
+    if (run.timedOut || run.aborted) {
+      done(null, 'the hidden tests timed out, so they say nothing about the change');
+      out[out.length - 1]!.timedOut = true;
+    }
     else if (run.code === 126 || run.code === 127) done(null, 'the testFiles command could not be started');
     else if (run.code !== 0) done(false, `exit ${run.code}`);
     else {

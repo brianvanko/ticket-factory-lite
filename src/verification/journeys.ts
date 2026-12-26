@@ -9,7 +9,7 @@ export const HttpStepSchema = z.object({
   method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).optional(),
   path: z.string().startsWith('/'),
   /** Test credentials only. `{{name}}` is replaced by a value an earlier step saved. */
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   body: z.unknown().optional(),
   /** Saves values from the JSON response for later steps: a name mapped to a dotted path. */
   save: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).optional(),
@@ -18,7 +18,7 @@ export const HttpStepSchema = z.object({
     bodyContains: z.array(z.string()).optional(),
     bodyNotContains: z.array(z.string()).optional(),
     /** Dotted path into the JSON body mapped to the exact expected value. */
-    json: z.record(z.unknown()).optional(),
+    json: z.record(z.string(), z.unknown()).optional(),
     /** Dotted paths that must not be present in the JSON body. */
     jsonAbsent: z.array(z.string()).optional(),
     /** true: the response must be described by the OpenAPI document and match it. false: skip the contract check for this step. */

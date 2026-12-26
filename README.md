@@ -11,7 +11,7 @@ what was left out and why is in [DESIGN.md](DESIGN.md).
 
 ## Quick start
 
-You need Node 22 or later, git, and the [Claude Code CLI](https://code.claude.com/docs) signed in or with an API key.
+You need Node 22.12 or later, git, and the [Claude Code CLI](https://code.claude.com/docs) signed in or with an API key.
 
 ```sh
 npm ci
@@ -100,8 +100,8 @@ not any agent, decides pass or fail from exit codes:
 What the factory does with the acceptance author's files:
 
 - Only **new** files under the repository's test paths count. Anything else it did in its copy is ignored.
-- Each file is run on a clean copy of the **base commit**. One that passes there proves nothing and is thrown away. With
-  pytest, one that cannot even be loaded is thrown away too, so a broken file cannot block every attempt.
+- Each file is run on a clean copy of the **base commit**. It is kept only if the runner's output shows a test that ran
+  and failed there. One that passes proves nothing; a helper, or a file that cannot be loaded, would block every attempt.
 - The kept files are run on every candidate, each as its own hidden case. When one fails, the coder is told its
   plain-word title (which restates the task), never its code.
 - They are not committed anywhere. After the run they are in the artifacts under `acceptance-generated/`, and the PR
@@ -110,7 +110,8 @@ What the factory does with the acceptance author's files:
 This is fully automatic, and it is an agent's reading of the ticket: independent of the coder, weaker than a person's
 own cases. For tickets that matter, add your own under `acceptance/` (below); both kinds run together. Switch the two
 steps off per run with `--no-plan` and `--no-acceptance-author`, or in the registry with `agent.plan` and
-`agent.acceptanceAuthor`. The acceptance author needs the profile's `testFiles` command.
+`agent.acceptanceAuthor`. The acceptance author needs the profile's `testFiles` command. If it is on and cannot finish
+(timeout, API or setup failure), the run stops as `infra_error` rather than going on without that gate.
 
 ## The registry
 
@@ -316,7 +317,9 @@ A journey is a JSON file: data, not code. The same format serves visible journey
 
 A hidden folder holds journeys (`*.json`) and, under `overlay/`, test files in the repository's own layout. Overlay
 files are copied onto a fresh copy of the candidate after setup has run, and run by name with the profile's `testFiles`
-command; the run counts only if the test runner's own output shows the files ran. The acceptance root defaults to
+command; the run counts only if the test runner's own output shows the files ran. Data files and fixture folders
+(`fixtures/`, `testdata/` and the like) are copied but not named to the command; so is a helper beside files that follow
+the runner's naming convention. The acceptance root defaults to
 `./acceptance`; point `--acceptance` or `FACTORY_ACCEPTANCE_DIR` at a private checkout to keep the cases out of this
 repository.
 
@@ -541,7 +544,8 @@ with a spend limit; never put production credentials in a profile's `env` or in 
 - Black-box verification starts one application with one command. Databases and caches come from the profile's
   `services`; a dependency with no public image (another team's service, a paid API) still needs a mock.
 - An agent running in a container (`agent.mode: docker`) cannot reach the profile's services yet. Verification can.
-- The budget uses the CLI's own cost estimate, which can overshoot by one response.
+- The budget uses the CLI's own cost estimate, which can overshoot by one response. A run that ends without reporting a
+  cost is counted at the most it was allowed to spend. The planner may use at most a quarter of the budget.
 - The onboarding command understands Node.js projects best; for others it says so and leaves the commands to you.
 - In Actions, the two images are built on each fresh runner (a few minutes). Publish them to your registry and set
   `agent.image` and `verification.image` to avoid that.

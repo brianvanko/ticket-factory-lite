@@ -392,6 +392,72 @@ describe('the engine: one task, one run, one verified draft PR', () => {
   });
 });
 
+describe('a budget that cannot be overspent', () => {
+  it('counts a run that reported no cost as the whole of what it was allowed', async () => {
+    const agent = new FakeAgent((cwd) => (writeFileSync(join(cwd, 'app.txt'), 'no\n'), { ok: false, timedOut: true, subtype: 'none', costUsd: null }));
+    const { go } = setup({ agent });
+    const { report } = await go({ budgetUsd: 2 });
+    expect(report.status).toBe('budget_exceeded');
+    expect(report.costUsd).toBe(2);
+    expect(agent.coderRuns).toHaveLength(1);
+    expect(report.notes.join(' ')).toMatch(/without reporting its cost/);
+  });
+
+  it('gives the second review attempt only what is left, and none when nothing is', async () => {
+    const unusable = (): unknown => ({ verdict: 'approve', summary: 'x', reliedOn: [], findings: [], criteria: [] });
+    const some = new FakeAgent(fix, unusable);
+    await setup({ agent: some }).go({ budgetUsd: 2 });
+    expect(some.reviewRuns.map((r) => r.maxBudgetUsd)).toEqual([1.5, 1]);
+    const none = new FakeAgent(fix, unusable);
+    const { report } = await setup({ agent: none }).go({ budgetUsd: 1 });
+    expect(none.reviewRuns).toHaveLength(1);
+    expect(report.status).toBe('budget_exceeded');
+  });
+});
+
+describe('a check that could not run', () => {
+  it('is tried again without the coder and ends as an infrastructure error', async () => {
+    const agent = new FakeAgent(fix);
+    const { go, host } = setup({ agent, profile: 'verification:\n  - no-such-command-here\n' });
+    const { report, exitCode } = await go();
+    expect(report.status).toBe('infra_error');
+    expect(exitCode).toBe(2);
+    expect(report.reason).toMatch(/could not run, twice/);
+    expect(agent.coderRuns).toHaveLength(1);
+    expect(agent.reviewRuns).toHaveLength(0);
+    expect(host.opened).toHaveLength(0);
+    expect(report.rounds[0]!.gates.map((g) => g.status)).toEqual(['passed', 'passed', 'could_not_run', 'not_run', 'not_run', 'not_run']);
+  });
+
+  it('succeeds when the second try runs', async () => {
+    const marker = join(tempDir(), 'seen');
+    const agent = new FakeAgent(fix);
+    const { go } = setup({ agent, profile: `verification:\n  - 'test -f ${marker} || { touch ${marker}; exit 127; }'\n` });
+    const { report } = await go();
+    expect(report.status).toBe('succeeded');
+    expect(agent.coderRuns).toHaveLength(1);
+    expect(report.rounds[0]!.gates.map((g) => g.name)).toEqual(['policy', 'setup', 'deterministic', 'blackbox', 'acceptance', 'review']);
+  });
+});
+
+describe('a reviewer that does not finish', () => {
+  it.each([
+    ['an API error', { ok: false, subtype: 'error_during_execution', error: 'API 529' }, 'infra_error', 2],
+    ['a timeout', { ok: false, timedOut: true, subtype: 'none' }, 'timeout', 1],
+    ['its budget limit', { ok: false, subtype: 'error_max_budget_usd' }, 'budget_exceeded', 1],
+  ] as const)('reports %s as what it is', async (_what, result, status, attempts) => {
+    const agent = new FakeAgent(fix);
+    const run = agent.run.bind(agent);
+    let reviews = 0;
+    agent.run = async (req) => (req.permissionMode === 'dontAsk' && req.prompt.includes('## The change (git diff') ? (reviews++, { ...(await run(req)), ...result }) : run(req));
+    const { go, host } = setup({ agent });
+    const { report } = await go();
+    expect(report.status).toBe(status);
+    expect(reviews).toBe(attempts);
+    expect(host.opened).toHaveLength(0);
+  });
+});
+
 describe('hidden acceptance in the engine', () => {
   const profile = 'verification:\n  - "true"\ntestFiles: sh run-tests.sh\n';
   const files = { 'app.txt': 'broken\n', 'run-tests.sh': 'for f in "$@"; do sh "$f" || exit 1; echo "ran $f"; done\n' };
@@ -429,6 +495,19 @@ describe('hidden acceptance in the engine', () => {
     const { report } = await go({ repairAttempts: 1 });
     expect(report.status).toBe('verification_failed');
     expect(host.opened).toHaveLength(0);
+  });
+
+  it('data fixtures in an overlay are laid into the checkout but not named to the test command', async () => {
+    const remote = makeRemote(['main'], files);
+    const config = makeFactory(remote.url, { profile });
+    const acceptance = join(tempDir(), 'acceptance');
+    const overlay = join(acceptance, 'app', 'APP-7', 'overlay', 'checks');
+    mkdirSync(join(overlay, 'fixtures'), { recursive: true });
+    writeFileSync(join(overlay, 'hidden.sh'), 'grep -q fixed app.txt && grep -q expected checks/data.json && test -f checks/fixtures/in.sh\n');
+    writeFileSync(join(overlay, 'data.json'), '{"expected": true}\n');
+    writeFileSync(join(overlay, 'fixtures', 'in.sh'), 'exit 9\n');
+    const { report } = await runFactory({ task: TASK, artifactsDir: join(tempDir(), 'a'), acceptanceRoot: acceptance }, { config, agent: new FakeAgent(fix), codeHost: new FakeHost() });
+    expect(report.status).toBe('succeeded');
   });
 
   it('required hidden cases that do not exist fail the run instead of being skipped', async () => {
