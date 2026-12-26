@@ -9,6 +9,7 @@ import { ConfigError } from './config.js';
 import { EgressSidecar, egressVariables } from './egress.js';
 import { run } from './util/exec.js';
 import { planeEnv } from './util/plane-env.js';
+import { createInternalNetwork } from './verification/services.js';
 
 export interface SandboxOptions {
   /** The factory repository, for docker/agent, docker/proxy and docker/egress. */
@@ -132,7 +133,7 @@ export class DockerClaude implements AgentRunner {
       await this.must(['build', '-q', '-t', this.o.image, '-f', join(this.o.root, 'docker/agent/Dockerfile'), join(this.o.root, 'docker/agent')], { DOCKER_BUILDKIT: '1' }, 20 * 60_000);
     }
     // The agents' network is internal: it has no route out. Each sidecar also sits on an ordinary bridge, its own way out.
-    await this.must(['network', 'create', '--internal', this.net]);
+    await createInternalNetwork(this.net, (args) => this.docker(args));
     await this.must(['network', 'create', this.outNet]);
     const m = this.o.model;
     // Only the variables this kind of access needs, and only those that have a value.

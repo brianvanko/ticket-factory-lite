@@ -64,6 +64,16 @@ export function serviceRunArgs(o: { container: string; name: string; spec: Servi
   ];
 }
 
+/**
+ * A network with no route out. `isolated` also leaves the host without an address on it, so a container cannot reach what
+ * the Docker host itself listens on; a daemon too old to know the option gets a plain internal network.
+ */
+export async function createInternalNetwork(name: string, dock: (args: string[]) => Promise<ExecResult>): Promise<void> {
+  let made = await dock(['network', 'create', '--internal', '-o', 'com.docker.network.bridge.gateway_mode_ipv4=isolated', name]);
+  if (made.code !== 0 && /gateway.?mode/i.test(made.stderr)) made = await dock(['network', 'create', '--internal', name]);
+  if (made.code !== 0) throw new Error(`could not create the internal network ${name}: ${made.stderr.trim().slice(-200)}`);
+}
+
 export class ServiceError extends Error {
   constructor(message: string) {
     super(message);
@@ -115,8 +125,9 @@ export class ServiceSet {
   private async up(signal?: AbortSignal): Promise<void> {
     if (this.mode === 'docker') {
       this.net = `tfl-svc-${this.id}`;
-      const made = await this.dock(['network', 'create', '--internal', this.net]);
-      if (made.code !== 0) throw new ServiceError(`could not create the service network: ${made.stderr.trim().slice(-200)}`);
+      await createInternalNetwork(this.net, (args) => this.dock(args)).catch((err: Error) => {
+        throw new ServiceError(err.message);
+      });
     }
     for (const [name, spec] of Object.entries(this.specs)) {
       const container = `tfl-svc-${this.id}-${name}`;

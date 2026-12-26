@@ -126,6 +126,7 @@ describe('credential separation', () => {
     expect(egress.filter((a) => a === '-v')).toHaveLength(1);
     expect(egress.join(' ')).toContain('-v /factory/docker/egress/squid.conf:/etc/squid/squid.conf:ro');
     expect(egress.join(' ')).not.toMatch(/docker\.sock|--privileged|-e /);
+    expect(egress.join(' ')).toMatch(/--user proxy:proxy --read-only .*--cap-drop ALL --security-opt no-new-privileges/);
   });
 });
 

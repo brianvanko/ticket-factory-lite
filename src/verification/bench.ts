@@ -3,20 +3,30 @@
 // local use and is not a sandbox.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EgressSidecar, egressVariables } from '../egress.js';
 import { run, shq, type ExecResult } from '../util/exec.js';
 import { planeEnv } from '../util/plane-env.js';
-import { interpolate, ServiceSet, type ServiceSpecs } from './services.js';
+import { createInternalNetwork, interpolate, ServiceSet, type ServiceSpecs } from './services.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+/** The factory repository, for docker/egress. */
+const ROOT = resolve(HERE, '../..');
+/** How much of the application's output is kept; the end of it, where the reason for a failure is. */
+export const MAX_APP_LOG = 5 * 1024 * 1024;
 export const RUNNER_FILES = ['journey-runner.mjs', 'openapi.mjs'].map((f) => join(HERE, f));
 
 export interface BenchExec {
   timeoutMs?: number;
   logFile?: string;
   signal?: AbortSignal;
+  /**
+   * For setup and install only: in a container, the package registries are reachable through the allowlist while this
+   * command runs. Without it a container has no way out. The host bench ignores it.
+   */
+  network?: boolean;
 }
 
 export interface JourneyRun {
@@ -189,13 +199,16 @@ const rand = (): string => randomBytes(4).toString('hex');
 
 /**
  * A throwaway container holding a copy of the candidate. Nothing on the host is mounted, the Docker socket is not passed,
- * and every Docker command runs with the allowlisted environment, never the orchestrator's own.
+ * and every Docker command runs with the allowlisted environment, never the orchestrator's own. Its networks are
+ * internal: the only way out is the registry allowlist, which exists while a command marked `network` runs.
  */
 export class DockerBench implements Bench {
   readonly kind = 'docker' as const;
   private name: string | null = null;
   private envArgs: string[];
   private readonly services: ServiceSet | null;
+  private net: string | null = null;
+  private egress: { sidecar: EgressSidecar; outNet: string } | null = null;
 
   constructor(
     private readonly image: string,
@@ -217,11 +230,13 @@ export class DockerBench implements Bench {
     if (this.name) return this.name;
     if (this.services) await this.services.start();
     const name = `tfl-bench-${rand()}`;
-    const started = await this.dock(['run', '-d', '--name', name, '--memory', this.memory, '--pids-limit', '2048', '--security-opt', 'no-new-privileges', this.image, 'sleep', 'infinity']);
+    this.net = `${name}-net`;
+    await createInternalNetwork(this.net, (args) => this.dock(args));
+    const started = await this.dock(['run', '-d', '--name', name, '--network', this.net, '--memory', this.memory, '--pids-limit', '2048', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', this.image, 'sleep', 'infinity']);
     if (started.code !== 0) throw new Error(`could not start a verification container from ${this.image}: ${started.stderr.trim().slice(-300)}`);
     this.name = name;
     if (this.services) {
-      // The services sit on a network with no route out. The bench joins it and keeps its own way to the registries.
+      // The services sit on their own network with no route out. The bench joins it; the registry allowlist never does.
       const joined = await this.dock(['network', 'connect', this.services.network!, name]);
       if (joined.code !== 0) throw new Error(`could not connect the verification container to its services: ${joined.stderr.trim().slice(-200)}`);
       const found = this.services.env();
@@ -233,7 +248,33 @@ export class DockerBench implements Bench {
 
   async exec(command: string, opts: BenchExec = {}): Promise<ExecResult> {
     const name = await this.start();
-    return this.dock(['exec', ...this.envArgs, '-w', '/work', name, 'sh', '-c', command], { logFile: opts.logFile, timeoutMs: opts.timeoutMs, signal: opts.signal });
+    const run = (env: string[]): Promise<ExecResult> => this.dock(['exec', ...this.envArgs, ...env, '-w', '/work', name, 'sh', '-c', command], { logFile: opts.logFile, timeoutMs: opts.timeoutMs, signal: opts.signal });
+    if (!opts.network) return run([]);
+    try {
+      const url = await this.openEgress(name);
+      const direct = ['localhost', '127.0.0.1', ...Object.entries(this.services?.env() ?? {}).filter(([k]) => k.endsWith('_HOST')).map(([, v]) => v)].join(',');
+      return await run(Object.entries({ ...egressVariables(url), NO_PROXY: direct, no_proxy: direct }).flatMap(([k, v]) => ['-e', `${k}=${v}`]));
+    } finally {
+      await this.closeEgress();
+    }
+  }
+
+  private async openEgress(name: string): Promise<string> {
+    const outNet = `${name}-out`;
+    const sidecar = new EgressSidecar({ root: ROOT, name: `${name}-egress`, outNet });
+    this.egress = { sidecar, outNet };
+    const made = await this.dock(['network', 'create', outNet]);
+    if (made.code !== 0) throw new Error(`could not create the registry network: ${made.stderr.trim().slice(-200)}`);
+    await sidecar.start(this.net!);
+    return sidecar.url;
+  }
+
+  /** Removes the way out, and with it the access of anything a command left running. */
+  private async closeEgress(): Promise<void> {
+    if (!this.egress) return;
+    await this.egress.sidecar.remove();
+    await this.dock(['network', 'rm', this.egress.outNet]);
+    this.egress = null;
   }
 
   async startApp(command: string): Promise<void> {
@@ -251,8 +292,13 @@ export class DockerBench implements Bench {
 
   async appLog(logFile: string): Promise<void> {
     if (!this.name) return;
+    // Read as content, never with `docker cp`: that copies a link the application planted as a link, and whatever later
+    // collects the artifacts would follow it on the host. Only a regular file is read, and only its end.
+    const r = await this.dock(['exec', this.name, 'sh', '-c', `f=/tmp/app.log; [ -f "$f" ] && [ ! -L "$f" ] && tail -c ${MAX_APP_LOG} "$f"`], { timeoutMs: 30_000 });
+    if (r.code !== 0) return;
     mkdirSync(dirname(logFile), { recursive: true });
-    await this.dock(['cp', `${this.name}:/tmp/app.log`, logFile]);
+    rmSync(logFile, { force: true });
+    writeFileSync(logFile, r.stdout);
   }
 
   async runJourneys(o: JourneyRun): Promise<ExecResult> {
@@ -315,12 +361,21 @@ export class DockerBench implements Bench {
 
   async cutNetwork(): Promise<boolean> {
     const name = await this.start();
-    return (await this.dock(['network', 'disconnect', 'bridge', name])).code === 0;
+    await this.closeEgress();
+    // Checked rather than assumed: every network the container is on has to be an internal one.
+    const on = await this.dock(['inspect', '--format', '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}} {{end}}', name]);
+    const nets = on.stdout.trim().split(/\s+/).filter(Boolean);
+    if (on.code !== 0 || nets.length === 0) return false;
+    const internal = await this.dock(['network', 'inspect', '--format', '{{.Internal}}', ...nets]);
+    return internal.code === 0 && internal.stdout.trim().split('\n').every((v) => v === 'true');
   }
 
   async stop(): Promise<void> {
     if (this.name) await this.dock(['rm', '-f', '-v', this.name]);
     this.name = null;
+    await this.closeEgress();
+    if (this.net) await this.dock(['network', 'rm', this.net]);
+    this.net = null;
     if (this.services) await this.services.stop();
   }
 }
