@@ -287,6 +287,33 @@ export async function buildCandidate(o: { baseGit: string; baseSha: string; patc
 }
 
 /**
+ * Makes the candidate's tree a child of `parent` (a commit that is already on the factory's branch), so that publishing it
+ * is an ordinary fast-forward. Returns null when the tree is the parent's: there is nothing new to publish.
+ */
+export async function commitOnto(o: { repoDir: string; parentFrom: string; parent: string; message: string }): Promise<string | null> {
+  await git(o.repoDir, ['fetch', '-q', '--no-tags', o.parentFrom, o.parent]);
+  const tree = (await git(o.repoDir, ['rev-parse', 'HEAD^{tree}'])).trim();
+  if (tree === (await git(o.repoDir, ['rev-parse', `${o.parent}^{tree}`])).trim()) return null;
+  const env = { GIT_AUTHOR_NAME: BOT.name, GIT_AUTHOR_EMAIL: BOT.email, GIT_COMMITTER_NAME: BOT.name, GIT_COMMITTER_EMAIL: BOT.email };
+  const sha = (await git(o.repoDir, [...SAFE, 'commit-tree', tree, '-p', o.parent, '-m', redactEmails(o.message)], env)).trim();
+  await git(o.repoDir, [...SAFE, 'reset', '-q', '--hard', sha]);
+  return sha;
+}
+
+/** Adds commits to a branch the factory made. No force: if anyone else has pushed to it, nothing happens. */
+export async function pushFollowUp(o: { repoDir: string; url: string; auth?: GitAuth; branch: string; base: string; expected: string; sha: string }): Promise<void> {
+  assertPushable(o.branch, o.base);
+  const now = (await remoteBranches(o.url, [o.branch], o.auth)).get(o.branch);
+  if (now !== o.expected) throw new BranchError(`${o.branch} is not where the factory left it (${now ? 'someone else pushed to it' : 'it was deleted'}); nothing was pushed`);
+  const r = await run('git', [...SAFE, 'push', '-q', o.url, `${o.sha}:refs/heads/${o.branch}`], { cwd: o.repoDir, env: gitEnv(o.auth), timeoutMs: GIT_TIMEOUT_MS });
+  if (r.code !== 0 || r.timedOut) {
+    if (/\[rejected\]|non-fast-forward|fetch first/i.test(r.stderr)) throw new BranchError(`${o.branch} moved during the push; nothing was overwritten`);
+    const kind = classifyRemoteFailure(r.stderr, r.timedOut);
+    throw new RemoteError(kind, `${REMOTE_HELP[kind]} while pushing ${o.branch}: ${r.stderr.trim().slice(-300)}`);
+  }
+}
+
+/**
  * Publishes the verified commit as a new branch. It refuses a base branch, refuses a branch that already exists, and pushes
  * without any force option, so git itself rejects a push that would move someone else's branch.
  */

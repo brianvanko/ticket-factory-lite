@@ -3,9 +3,10 @@
 // through AgentRunner. State is in memory and in one temporary folder that is deleted at the end.
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { ciFeedback, waitForChecks, type Clock } from './ci.js';
 import { CODER_DENIED, CODER_TOOLS, modelAuthKind, type AgentRunner } from './claude.js';
 import { baseBranchAllowed, ConfigError, loadProfile, profileCommands, remoteUrl, resolveRepository, type FactoryConfig, type Profile, type RepoEntry, type Task } from './config.js';
-import { BranchError, buildCandidate, capturePatch, changedFiles, changedPaths, cloneAt, featureBranch, fetchBase, FEATURE_PREFIX, newRunId, pushEvidence, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, type GitAuth } from './git.js';
+import { BranchError, buildCandidate, capturePatch, changedFiles, changedPaths, cloneAt, commitOnto, featureBranch, fetchBase, FEATURE_PREFIX, newRunId, pushEvidence, pushFollowUp, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, type GitAuth } from './git.js';
 import { touchesUi } from './diagram.js';
 import type { CodeHost } from './github.js';
 import { rulesFor, validatePatch, type PatchRules } from './patch.js';
@@ -67,6 +68,10 @@ export interface Deps {
   runId?: string;
   /** Runs a scanner container. Tests replace it. */
   scan?: ScanRunner;
+  /** Time, for the wait on the pull request's checks. Tests replace it. */
+  clock?: Clock;
+  /** Renews a credential that is about to expire. Called before each request that follows a wait. */
+  refreshAuth?: () => Promise<void>;
 }
 
 /** Up to four pictures from the visible browser journeys of a round: the last step of each. Never from a hidden case. */
@@ -145,7 +150,7 @@ export interface RunResult {
   exitCode: number;
 }
 
-const EXIT: Record<RunStatus, number> = { succeeded: 0, verified_local: 0, dry_run: 0, duplicate: 0, verification_failed: 1, timeout: 1, budget_exceeded: 1, rejected: 2, infra_error: 2, policy_violation: 3 };
+const EXIT: Record<RunStatus, number> = { succeeded: 0, verified_local: 0, dry_run: 0, duplicate: 0, verification_failed: 1, ci_failed: 1, ci_unverified: 1, timeout: 1, budget_exceeded: 1, rejected: 2, infra_error: 2, policy_violation: 3 };
 
 export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResult> {
   const { config } = deps;
@@ -220,6 +225,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     const url = remoteUrl(registry, repo);
     log(`repository: ${repo.repository} (${via}), profile ${repo.profile}`);
 
+    if (repo.ci.enabled && !opts.dryRun && !opts.localOnly && deps.codeHost && !(deps.codeHost.commitChecks && deps.codeHost.checkLog)) throw new ConfigError('ci.enabled needs a code host that can read checks');
     if (!opts.dryRun && !opts.localOnly && !deps.codeHost) throw new ConfigError('no GitHub credential: set GH_APP_ID and GH_APP_PRIVATE_KEY, or FACTORY_GITHUB_TOKEN, or run with --local-only');
 
     const base = await selectBaseBranch({ url, auth: deps.gitAuth, override: opts.baseBranch, configured: repo.baseBranch, isAllowed: (b) => baseBranchAllowed(repo, b) });
@@ -409,9 +415,14 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       ...generated.filter((c) => c.kept && c.dir).map((c) => ({ dirs: [c.dir!], title: c.titles.length ? `${c.path}: ${c.titles.slice(0, 6).join('; ')}` : c.path })),
     ];
 
-    // 9 to 14: implement, verify, review, repair, and verify everything again.
-    for (let n = 0; n <= repairLimit; n++) {
+    // What the factory has pushed so far in this run: the next commit goes on top of it.
+    let pushed: { sha: string; dir: string } | null = null;
+    let next = 0;
+    // 9 to 14: implement, verify, review, repair, and verify everything again. A red pipeline comes back round here.
+    for (;;) {
+    for (let n = next; n <= repairLimit; n++) {
       if (deadline.signal.aborted) break;
+      if (overBudget() && report.pullRequest) break;
       if (overBudget()) {
         finish('budget_exceeded', `The run spent $${report.costUsd.toFixed(2)} of its $${budget!.toFixed(2)} budget before a change passed.`);
         return await done();
@@ -485,7 +496,17 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       // The candidate is the base commit plus the validated patch, in a fresh clone. Verification never runs in the
       // agent's own folder, so nothing the agent left outside the patch can affect a result.
       const candidate = join(runDir, `candidate-${n}`);
-      const sha = await buildCandidate({ baseGit, baseSha, patch: verdict.canonicalPatch, dest: candidate, branch, message: `${task.id}: ${task.title}`.slice(0, 200) });
+      const message = `${task.id}: ${task.title}`.slice(0, 200);
+      let sha = await buildCandidate({ baseGit, baseSha, patch: verdict.canonicalPatch, dest: candidate, branch, message });
+      if (pushed) {
+        const onTop = await commitOnto({ repoDir: candidate, parentFrom: pushed.dir, parent: pushed.sha, message: `${task.id}: repair ${n}` });
+        if (!onTop) {
+          gate('policy', 'failed', 'the change is the same as the commit that is already on the branch');
+          feedback = `${feedback}\n\nYou changed nothing. The failure above is still there.`.slice(-MAX_FEEDBACK);
+          continue;
+        }
+        sha = onTop;
+      }
       round.candidateSha = sha;
 
       // Scans read the candidate without running it, so they come first.
@@ -708,6 +729,10 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
 
     const last = report.rounds[report.rounds.length - 1];
     if (!last?.passed) {
+      if (report.pullRequest) {
+        const why = deadline.signal.aborted ? 'the run reached its time limit' : overBudget() ? 'the budget is used up' : 'no repair passed the factory\'s own gates';
+        return await pipelineRed(`The pipeline failed on ${pushed!.sha.slice(0, 12)} and ${why}.`);
+      }
       if (deadline.signal.aborted) finish('timeout', `The run reached its limit of ${Math.round(timeoutMs / 60_000)} minutes before a change passed every mandatory gate.`);
       else if (overBudget()) finish('budget_exceeded', `The run spent $${report.costUsd.toFixed(2)} of its $${budget!.toFixed(2)} budget before a change passed.`);
       else finish('verification_failed', `No change passed every mandatory gate after the implementation and ${repairLimit} repair attempt(s). Last round: ${last?.gates.filter((g) => g.status === 'failed' || g.status === 'could_not_run').map((g) => `${g.name} ${g.status.replace(/_/g, ' ')}`).join(', ') || 'no result'}.`);
@@ -734,9 +759,17 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       finish('verified_local', `Every mandatory gate passed. Local-only: ${branch} was not pushed and no pull request was opened. The change is in change.diff.`);
       return await done();
     }
-    log(`pushing ${branch} and opening a draft pull request into ${base.branch}`);
-    await pushNewBranch({ repoDir: candidate, url, auth: deps.gitAuth, branch, base: base.branch, sha });
-    if (shots.length > 0 && report.ui) {
+    await deps.refreshAuth?.();
+    if (pushed) {
+      log(`pushing a new commit to ${branch}`);
+      await pushFollowUp({ repoDir: candidate, url, auth: deps.gitAuth, branch, base: base.branch, expected: pushed.sha, sha });
+    } else {
+      log(`pushing ${branch} and opening a draft pull request into ${base.branch}`);
+      await pushNewBranch({ repoDir: candidate, url, auth: deps.gitAuth, branch, base: base.branch, sha });
+    }
+    const first = !report.pullRequest;
+    pushed = { sha, dir: candidate };
+    if (first && shots.length > 0 && report.ui) {
       // The pictures go to a branch of their own, so the pull request's head stays exactly the verified commit.
       try {
         const evidenceSha = await pushEvidence({ files: shots.map((s) => ({ from: s.file, name: s.name })), workDir: join(runDir, 'evidence'), url, auth: deps.gitAuth, branch: `${FEATURE_PREFIX}evidence/${branch.slice(FEATURE_PREFIX.length)}`, base: base.branch, message: `Screenshots for ${task.id} (run ${runId})` });
@@ -746,11 +779,38 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
         report.ui = { changed: true, screenshots: [], note: `the screenshots could not be published (${text(err).slice(0, 160)}); they are in the run's artifacts` };
       }
     }
-    prBody = renderPrBody(report);
-    const pr = await deps.codeHost!.openDraftPr({ slug: repo.repository, branch, base: base.branch, title: `${task.id}: ${task.title}`, body: prBody });
-    report.pullRequest = { url: pr.url, number: pr.number, base: pr.base, draft: pr.draft };
-    finish('succeeded', `Draft pull request ${pr.url} into ${pr.base}.`);
-    return await done();
+    if (first) {
+      prBody = renderPrBody(report);
+      const pr = await deps.codeHost!.openDraftPr({ slug: repo.repository, branch, base: base.branch, title: `${task.id}: ${task.title}`, body: prBody });
+      report.pullRequest = { url: pr.url, number: pr.number, base: pr.base, draft: pr.draft };
+    }
+    const pr = report.pullRequest!;
+    if (!repo.ci.enabled) {
+      finish('succeeded', `Draft pull request ${pr.url} into ${pr.base}.`);
+      return await done();
+    }
+
+    log(`waiting for the checks on ${sha.slice(0, 12)}`);
+    const outcome = await waitForChecks(async () => {
+      await deps.refreshAuth?.();
+      return deps.codeHost!.commitChecks!(repo.repository, sha);
+    }, repo.ci, { clock: deps.clock, signal: deadline.signal });
+    (report.ci ??= []).push({ sha, result: outcome.result, detail: outcome.detail });
+    log(`pipeline: ${outcome.result.replace(/_/g, ' ')}: ${outcome.detail}`);
+    if (outcome.result === 'passed') {
+      finish('succeeded', `Draft pull request ${pr.url} into ${pr.base}. Its checks passed (${outcome.detail}).`);
+      return await done();
+    }
+    if (outcome.result !== 'failed') {
+      await tell(`Ticket Factory Lite: the pipeline on ${sha.slice(0, 12)} gave no verdict (${outcome.detail}). Treat this change as not verified by CI.`);
+      finish('ci_unverified', `Draft pull request ${pr.url} is open, but its pipeline gave no verdict: ${outcome.detail}.`);
+      return await done();
+    }
+    if (last.n >= repairLimit) return await pipelineRed(`The pipeline failed on ${sha.slice(0, 12)} (${outcome.detail}) and the repair limit of ${repairLimit} is used up.`);
+    await deps.refreshAuth?.();
+    feedback = (await ciFeedback(outcome, (c) => deps.codeHost!.checkLog!(repo.repository, c))).slice(0, MAX_FEEDBACK);
+    next = last.n + 1;
+    }
   } catch (err) {
     if (err instanceof ConfigError || err instanceof BranchError || err instanceof RealCredentialError) finish('rejected', text(err));
     else if (err instanceof RemoteError) finish('infra_error', `${text(err)} (${err.kind.replace(/_/g, ' ')})`);
@@ -764,6 +824,21 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     // 19: nothing is kept. An interrupted run starts again from the beginning.
     if (runDir && !opts.keepWorkspace) removeRunDir(runDir);
     else if (runDir) log(`workspace kept at ${runDir}`);
+  }
+
+  /** A comment that cannot be posted is noted, and changes nothing about the result. */
+  async function tell(message: string): Promise<void> {
+    try {
+      await deps.codeHost?.comment?.(report.repository!.slug, report.pullRequest!.number, message);
+    } catch (err) {
+      report.notes.push(`The pull request could not be commented on: ${text(err).slice(0, 160)}`);
+    }
+  }
+
+  async function pipelineRed(reason: string): Promise<RunResult> {
+    await tell(`Ticket Factory Lite: **pipeline failing**. ${reason} A person needs to take it from here.`);
+    finish('ci_failed', `${reason} The draft pull request ${report.pullRequest!.url} is left open, marked as failing.`);
+    return await done();
   }
 
   function acceptanceRoot(): string {

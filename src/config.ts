@@ -104,6 +104,19 @@ const RepoSchema = z.object({
   baseBranch: z.string().optional(),
   /** Branches an explicit `--base` may name. Globs. */
   allowedBaseBranches: z.array(z.string()).default(['main', 'develop']),
+  /**
+   * Wait for the draft pull request's checks and repair from failures. Read only: the factory starts, stops and changes
+   * nothing in the CI system. Off by default.
+   */
+  ci: z.object({
+    enabled: z.boolean().default(false),
+    timeoutMinutes: z.number().positive().max(180).default(30),
+    /** How long to wait for a first check to appear before saying there are none. */
+    appearMinutes: z.number().positive().max(60).default(5),
+    pollSeconds: z.number().min(15).max(600).default(30),
+    /** Check names that must all have passed. Empty: every check that reports on the commit. */
+    required: z.array(z.string()).default([]),
+  }).strict().prefault({}),
   /** Changes to the shared profile for this repository only. */
   overrides: z.record(z.string(), z.unknown()).default({}),
 }).strict();
