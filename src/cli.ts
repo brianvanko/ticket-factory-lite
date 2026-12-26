@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { HostClaude, type AgentRunner } from './claude.js';
 import { ConfigError, loadConfig, loadProfile, remoteUrl, resolveRepository, type Task } from './config.js';
 import { runFactory } from './factory.js';
+import { githubReporter, reworkRequest, type Resume } from './triggers.js';
 import { gitAuth, gitEnv, newRunId, type GitAuth } from './git.js';
 import { GitHub, githubCredential, type GithubCredential } from './github.js';
 import { agentProposal, inspectRepository, proveProposal, renderProof, renderCoverage, coverageMap, renderProposal, writeProposal, type Proof, type SurfaceItem } from './onboard.js';
@@ -22,6 +23,7 @@ const HELP = `ticket-factory-lite: one task, one ephemeral run, one verified dra
   factory run --repo <key|owner/name> --task "<text>"      a task typed by hand
   factory run --repo <key|owner/name> --spec ./task.md     a Markdown specification
   factory run --jira PROJ-123 [--repo <key|owner/name>]    a Jira ticket, read from Jira
+  factory rework --repo <key> --pr <n> --comment <id>      act on a "/factory rework" comment (same run options)
 
   Options for run:
     --base <branch>              base branch override (must be authorized for the repository and exist)
@@ -80,11 +82,11 @@ async function ensureImage(tag: string, root: string, name: string, log: (m: str
   if (built.code !== 0) throw new Error(`could not build ${tag}: ${(built.stderr + built.stdout).trim().slice(-600)}`);
 }
 
-async function cmdRun(argv: string[]): Promise<number> {
+async function cmdRun(argv: string[], rework = false): Promise<number> {
   const { values: v } = parseArgs({
     args: argv,
     options: {
-      repo: { type: 'string' }, task: { type: 'string' }, spec: { type: 'string' }, jira: { type: 'string' }, 'jira-mock': { type: 'string' },
+      pr: { type: 'string' }, comment: { type: 'string' }, repo: { type: 'string' }, task: { type: 'string' }, spec: { type: 'string' }, jira: { type: 'string' }, 'jira-mock': { type: 'string' },
       base: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'local-only': { type: 'boolean' }, repairs: { type: 'string' }, timeout: { type: 'string' },
       budget: { type: 'string' }, model: { type: 'string' }, 'agent-mode': { type: 'string' }, 'verify-mode': { type: 'string' },
       'jira-report': { type: 'boolean' }, 'no-jira-report': { type: 'boolean' }, 'github-auth': { type: 'string' },
@@ -107,12 +109,17 @@ async function cmdRun(argv: string[]): Promise<number> {
   if (testChanges !== undefined && !['allow', 'add-only', 'none'].includes(testChanges)) fail('--test-changes is allow, add-only or none');
   if (v['github-auth'] !== undefined && v['github-auth'] !== 'gh') fail('--github-auth only accepts "gh"');
   const sources = [v.task, v.spec, v.jira].filter((x) => x !== undefined).length;
-  if (sources !== 1) fail('give exactly one of --task, --spec or --jira');
+  const id = (value: string | undefined, name: string): number => (/^[1-9]\d{0,11}$/.test(value ?? '') ? Number(value) : fail(`--${name} needs a number`));
+  if (rework) {
+    if (sources !== 0 || !v.repo || v.base !== undefined) fail('rework takes --repo, --pr and --comment, and no task or base');
+  } else if (sources !== 1) fail('give exactly one of --task, --spec or --jira');
   const dryRun = v['dry-run'] === true;
   const localOnly = v['local-only'] === true;
 
   // Intake. Both sources end in the same Task, and the engine sees only that.
-  let task: Task;
+  // Work from GitHub is read after the credential exists: see below.
+  let task: Task | null = null;
+  let resume: Resume | undefined;
   let jiraWrites = false;
   const mock = v['jira-mock'] ?? process.env.FACTORY_JIRA_MOCK;
   if (v.jira !== undefined) {
@@ -125,11 +132,10 @@ async function cmdRun(argv: string[]): Promise<number> {
     }
     const wanted = v['no-jira-report'] ? false : v['jira-report'] === true || registry.jira.report.enabled;
     jiraWrites = wanted && !mock && !dryRun && !localOnly;
-  } else task = manualTask({ text: v.task, specFile: v.spec });
-  log(`task ${task.id}: ${task.title}`);
+  } else if (!rework) task = manualTask({ text: v.task, specFile: v.spec });
 
   // The repository is resolved here once, only to mint a credential scoped to it. The engine resolves and checks it again.
-  const { repo } = resolveRepository(registry, task, v.repo);
+  const { repo } = resolveRepository(registry, task ?? { id: 'github' }, v.repo);
   let credential: GithubCredential | null = null;
   let auth: GitAuth | undefined;
   let agent: AgentRunner | null = null;
@@ -163,6 +169,20 @@ async function cmdRun(argv: string[]): Promise<number> {
       await old.revoke().catch(() => undefined);
     };
     let reporter: Reporter | null = null;
+    let baseBranch = v.base;
+    const reads = (): GitHub => codeHost ?? fail('this needs a GitHub credential');
+    if (rework) {
+      const number = id(v.pr, 'pr');
+      const got = await reworkRequest(reads(), repo, number, id(v.comment, 'comment'));
+      if ('duplicate' in got) {
+        log(got.duplicate);
+        return 0;
+      }
+      ({ task, resume, baseBranch } = got);
+      if (!dryRun && !localOnly) reporter = githubReporter(reads(), repo.repository, number, log);
+    }
+    if (!task) return fail('no task');
+    log(`task ${task.id}: ${task.title}`);
     if (jiraWrites) reporter = jiraReporter(jiraClientFromEnv(registry.jira), task.id, runId, registry.jira, log);
     else if (task.source === 'jira') log('Jira writes are off for this run');
 
@@ -170,7 +190,8 @@ async function cmdRun(argv: string[]): Promise<number> {
       {
         task,
         repo: v.repo,
-        baseBranch: v.base,
+        baseBranch,
+        resume,
         dryRun,
         localOnly,
         repairAttempts: num(v.repairs, 'repairs'),
@@ -318,6 +339,7 @@ async function main(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   try {
     if (command === 'run') process.exitCode = await cmdRun(rest);
+    else if (command === 'rework') process.exitCode = await cmdRun(rest, true);
     else if (command === 'onboard') process.exitCode = await cmdOnboard(rest);
     else if (command === 'check') process.exitCode = cmdCheck(rest);
     else {

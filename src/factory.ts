@@ -6,9 +6,10 @@ import { join, resolve } from 'node:path';
 import { ciFeedback, waitForChecks, type Clock } from './ci.js';
 import { CODER_DENIED, CODER_TOOLS, modelAuthKind, type AgentRunner } from './claude.js';
 import { baseBranchAllowed, ConfigError, loadProfile, profileCommands, remoteUrl, resolveRepository, type FactoryConfig, type Profile, type RepoEntry, type Task } from './config.js';
-import { BranchError, buildCandidate, capturePatch, changedFiles, changedPaths, cloneAt, commitOnto, featureBranch, fetchBase, FEATURE_PREFIX, newRunId, pushEvidence, pushFollowUp, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, type GitAuth } from './git.js';
+import { BranchError, buildCandidate, capturePatch, changedFiles, changedPaths, cloneAt, commitOnto, featureBranch, fetchBase, FEATURE_PREFIX, mergeBase, newRunId, pushEvidence, pushFollowUp, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, type GitAuth } from './git.js';
 import { touchesUi } from './diagram.js';
 import type { CodeHost } from './github.js';
+import { REWORK_TRAILER, type Resume } from './triggers.js';
 import { rulesFor, validatePatch, type PatchRules } from './patch.js';
 import { planForCoder, runPlanner, type Plan } from './plan.js';
 import { isSuccess, renderPrBody, renderTicketComment, writeReport, type GateSummary, type RoundRecord, type RunReport, type RunStatus } from './report.js';
@@ -47,6 +48,8 @@ export interface RunOptions {
   testChanges?: PatchRules['testChanges'];
   /** Open a new PR even though an open factory PR for this ticket exists. */
   allowDuplicate?: boolean;
+  /** Continue an open factory pull request: the work starts from its head and goes onto its branch. */
+  resume?: Resume;
   keepWorkspace?: boolean;
   /** Override the registry: check the profile on the untouched base commit before any agent runs. */
   baseline?: boolean;
@@ -229,13 +232,14 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     if (!opts.dryRun && !opts.localOnly && !deps.codeHost) throw new ConfigError('no GitHub credential: set GH_APP_ID and GH_APP_PRIVATE_KEY, or FACTORY_GITHUB_TOKEN, or run with --local-only');
 
     const base = await selectBaseBranch({ url, auth: deps.gitAuth, override: opts.baseBranch, configured: repo.baseBranch, isAllowed: (b) => baseBranchAllowed(repo, b) });
-    const branch = featureBranch(task.id, runId);
+    const resume = opts.resume;
+    const branch = resume?.branch ?? featureBranch(task.id, runId);
     report.base = { branch: base.branch, sha: base.sha, selectedBecause: base.reason };
     report.branch = branch;
     log(`base branch: ${base.branch} at ${base.sha.slice(0, 12)} (${base.reason}); feature branch: ${branch}`);
 
     // A ticket that already has an open factory PR does not get a second one. The code host is the only memory there is.
-    if (deps.codeHost && task.source === 'jira' && !opts.allowDuplicate && !opts.localOnly) {
+    if (deps.codeHost && (task.source === 'jira' || task.source === 'github-issue') && !opts.allowDuplicate && !opts.localOnly) {
       const open = await deps.codeHost.openPrsWithPrefix(repo.repository, `${FEATURE_PREFIX}${task.id}-`);
       if (open.length > 0) {
         report.pullRequest = { url: open[0]!.url, number: open[0]!.number, base: open[0]!.base, draft: open[0]!.draft };
@@ -249,7 +253,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       report.notes.push(
         `Would run: ${[...profile.setup, ...profileCommands(profile).map((c) => c.run)].map((c) => `\`${c}\``).join(', ') || 'no commands'}.`,
         `Hidden acceptance: ${acc.journeyDirs.length + acc.overlayDirs.length > 0 ? 'cases exist for this task' : 'none for this task'}.`,
-        `Would push ${branch} and open a draft pull request into ${base.branch}.`,
+        resume ? `Would push a new commit to ${branch}.` : `Would push ${branch} and open a draft pull request into ${base.branch}.`,
       );
       finish('dry_run', 'The task, the repository and the base branch were resolved. Nothing was cloned, run, pushed or written.');
       return await done();
@@ -263,10 +267,17 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     // 4 to 6: an isolated temporary folder. base.git is the only thing fetched from the code host.
     runDir = createRunDir(runId);
     const baseGit = join(runDir, 'base.git');
-    const baseSha = await fetchBase(url, base.branch, baseGit, deps.gitAuth);
+    let baseSha = await fetchBase(url, base.branch, baseGit, deps.gitAuth);
+    if (resume) {
+      // For a rework the change is everything the branch holds, so it is judged from where the branch left the base.
+      const head = await fetchBase(url, resume.branch, baseGit, deps.gitAuth);
+      if (head !== resume.headSha) throw new BranchError(`${resume.branch} moved while the rework was being prepared; ask again`);
+      baseSha = await mergeBase(baseGit, baseSha, head);
+      report.pullRequest = { url: resume.url, number: resume.number, base: base.branch, draft: true };
+    }
     report.base.sha = baseSha;
     const workspace = join(runDir, 'workspace');
-    await cloneAt(baseGit, baseSha, workspace, branch);
+    await cloneAt(baseGit, resume?.headSha ?? baseSha, workspace, branch);
 
     const visibleJourneys = join(root, 'journeys', repo.key);
     const hostVerify = registry.verification.mode === 'host';
@@ -345,7 +356,16 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     }
 
     // What setup itself wrote (a lock file the repository does not commit, a generated file) is not the agent's change.
-    const setupWrote = await changedPaths(baseGit, workspace, baseSha);
+    const setupWrote = await changedPaths(baseGit, workspace, resume?.headSha ?? baseSha);
+    if (resume) {
+      // Leaving such a path out of the change would undo what the pull request did to it.
+      const prFiles = new Set((await changedFiles(baseGit, baseSha, resume.headSha)).map((x) => x.path));
+      const clash = setupWrote.filter((p) => prFiles.has(p));
+      if (clash.length > 0) {
+        finish('infra_error', `Setup rewrites files the pull request changed (${clash.slice(0, 5).join(', ')}), so this branch cannot be reworked.`);
+        return await done();
+      }
+    }
     if (setupWrote.length > 0) report.notes.push(`Setup changed ${setupWrote.length} tracked or unignored path(s) before the agent started (${setupWrote.slice(0, 5).map((p) => `\`${p}\``).join(', ')}${setupWrote.length > 5 ? ', …' : ''}). They are left out of the change. Consider committing or ignoring them in the repository.`);
 
     // 8: centrally maintained skills, as sanitised copies that never become part of the change.
@@ -381,7 +401,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     // Before any code: a plan, and the checks the result will be judged by. Each is written by its own agent run. The
     // coder is given the plan. It is never given the checks.
     let plan: Plan | null = null;
-    if (opts.plan ?? registry.agent.plan) {
+    if (opts.plan ?? (registry.agent.plan && !resume)) {
       log('planning');
       const p = await runPlanner(agent, root, { task, cwd: workspace, model, maxTurns: Math.min(registry.agent.maxTurns, 30), timeoutMs: Math.min(10 * 60_000, remainingMs()), maxBudgetUsd: budget === undefined ? undefined : budget / 4, logFile: join(artifactsDir, 'plan', 'logs', 'planner.jsonl'), signal: deadline.signal });
       plan = p.plan;
@@ -416,13 +436,15 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     ];
 
     // What the factory has pushed so far in this run: the next commit goes on top of it.
-    let pushed: { sha: string; dir: string } | null = null;
+    let pushed: { sha: string; dir: string } | null = resume ? { sha: resume.headSha, dir: baseGit } : null;
+    let published = false;
+    const trailer = resume ? `\n\n${REWORK_TRAILER}: ${resume.commentId}` : '';
     let next = 0;
     // 9 to 14: implement, verify, review, repair, and verify everything again. A red pipeline comes back round here.
     for (;;) {
     for (let n = next; n <= repairLimit; n++) {
       if (deadline.signal.aborted) break;
-      if (overBudget() && report.pullRequest) break;
+      if (overBudget() && published) break;
       if (overBudget()) {
         finish('budget_exceeded', `The run spent $${report.costUsd.toFixed(2)} of its $${budget!.toFixed(2)} budget before a change passed.`);
         return await done();
@@ -499,7 +521,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       const message = `${task.id}: ${task.title}`.slice(0, 200);
       let sha = await buildCandidate({ baseGit, baseSha, patch: verdict.canonicalPatch, dest: candidate, branch, message });
       if (pushed) {
-        const onTop = await commitOnto({ repoDir: candidate, parentFrom: pushed.dir, parent: pushed.sha, message: `${task.id}: repair ${n}` });
+        const onTop = await commitOnto({ repoDir: candidate, parentFrom: pushed.dir, parent: pushed.sha, message: `${task.id}: ${resume ? 'rework' : `repair ${n}`}${trailer}` });
         if (!onTop) {
           gate('policy', 'failed', 'the change is the same as the commit that is already on the branch');
           feedback = `${feedback}\n\nYou changed nothing. The failure above is still there.`.slice(-MAX_FEEDBACK);
@@ -729,7 +751,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
 
     const last = report.rounds[report.rounds.length - 1];
     if (!last?.passed) {
-      if (report.pullRequest) {
+      if (published) {
         const why = deadline.signal.aborted ? 'the run reached its time limit' : overBudget() ? 'the budget is used up' : 'no repair passed the factory\'s own gates';
         return await pipelineRed(`The pipeline failed on ${pushed!.sha.slice(0, 12)} and ${why}.`);
       }
@@ -768,6 +790,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       await pushNewBranch({ repoDir: candidate, url, auth: deps.gitAuth, branch, base: base.branch, sha });
     }
     const first = !report.pullRequest;
+    published = true;
     pushed = { sha, dir: candidate };
     if (first && shots.length > 0 && report.ui) {
       // The pictures go to a branch of their own, so the pull request's head stays exactly the verified commit.
@@ -786,7 +809,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     }
     const pr = report.pullRequest!;
     if (!repo.ci.enabled) {
-      finish('succeeded', `Draft pull request ${pr.url} into ${pr.base}.`);
+      finish('succeeded', resume ? `A new commit is on ${pr.url}.` : `Draft pull request ${pr.url} into ${pr.base}.`);
       return await done();
     }
 

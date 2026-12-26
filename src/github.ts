@@ -194,6 +194,16 @@ export class GitHub implements CodeHost {
     await this.api.request('POST', `/repos/${slug(repo)}/issues/${number}/comments`, { body: outbound(body).slice(0, 60_000) }, { retry: 'safe-only' });
   }
 
+  /** A read of one thing under a repository. 404 is null. */
+  async read<T>(repo: string, path: string): Promise<T | null> {
+    return this.api.find<T>(`/repos/${slug(repo)}/${path}`);
+  }
+
+  /** Every page of a list under a repository. */
+  async readAll<T>(repo: string, path: string): Promise<T[]> {
+    return this.api.paginate<T>(`/repos/${slug(repo)}/${path}`);
+  }
+
   async openPrsWithPrefix(slug: string, prefix: string): Promise<PullRequest[]> {
     // The whole list, never the first page: a duplicate on page two is still a duplicate.
     const all = await this.api.paginate<GhPull>(`/repos/${slug}/pulls?state=open`);

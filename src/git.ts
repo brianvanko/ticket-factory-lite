@@ -168,6 +168,10 @@ export async function fetchBase(url: string, branch: string, dest: string, auth:
   return sha;
 }
 
+export async function mergeBase(repo: string, a: string, b: string): Promise<string> {
+  return (await git(repo, ['merge-base', a, b])).trim();
+}
+
 /** Fresh checkout of `source` at exactly `sha`, optionally on a new local branch. */
 export async function cloneAt(source: string, sha: string, dest: string, branch?: string): Promise<void> {
   rmSync(dest, { recursive: true, force: true });
