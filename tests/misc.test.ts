@@ -125,6 +125,19 @@ describe('onboarding', () => {
   });
 });
 
+describe('the CI workflow', () => {
+  const text = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const wf = parse(text) as { on: Record<string, unknown>; permissions: Record<string, string>; jobs: Record<string, { env?: Record<string, string>; steps: { run?: string }[] }> };
+
+  it('runs on push and pull requests, reads only, holds no secret, and puts no expression in a script', () => {
+    expect(Object.keys(wf.on).sort()).toEqual(['pull_request', 'push']);
+    expect(wf.permissions).toEqual({ contents: 'read' });
+    expect(text).not.toMatch(/secrets\.|persist-credentials: true|\$\{\{/);
+    expect(wf.jobs.verify!.steps.map((s) => s.run)).toEqual(expect.arrayContaining(['npm ci', 'npm run verify']));
+    expect(wf.jobs.docker!.env).toEqual({ TFL_DOCKER_TESTS: '1' });
+  });
+});
+
 describe('the GitHub Actions workflow', () => {
   const text = readFileSync(join(REPO_ROOT, '.github/workflows/factory.yml'), 'utf8');
   const wf = parse(text) as { on: Record<string, unknown>; permissions: Record<string, string>; concurrency: { group: string; 'cancel-in-progress': boolean }; jobs: { run: { 'runs-on': string; steps: { name?: string; run?: string; uses?: string; if?: string; env?: Record<string, string>; with?: Record<string, unknown> }[] } } };

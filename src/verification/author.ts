@@ -2,7 +2,7 @@
 // task and the base commit alone. The factory then decides which of its files are usable:
 //   - only new files under the repository's test paths count; anything else it did is ignored;
 //   - a file must fail on the untouched base commit, because a check that already passes proves nothing;
-//   - where the runner can tell (pytest), it must fail as a test, not as a file that cannot be loaded.
+//   - the runner's output must show a test that ran and failed: a helper or a file that cannot be loaded is not a check.
 // The coder never sees these files. They are run on every candidate like any other hidden case, and are shown to the
 // person who reviews the pull request once the run is over.
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
@@ -16,7 +16,7 @@ import { matchesAny } from '../util/glob.js';
 import { redactEmails } from '../util/pii.js';
 import { scrub } from '../util/scrub.js';
 import { findSecrets } from '../util/secret-screen.js';
-import { detectRunner } from './acceptance.js';
+import { detectRunner, reportedFailedTest } from './acceptance.js';
 import { HostBench, type Bench } from './bench.js';
 import { runSetup } from './runner.js';
 import type { ServiceSet } from './services.js';
@@ -43,6 +43,8 @@ export interface AuthorRun {
   costUsd: number;
   /** Why there are no checks, when there are none. */
   note?: string;
+  /** The author could not do its work, so the gate is missing. Not set when it ran and left nothing usable. */
+  failure?: 'infra' | 'budget';
 }
 
 export interface AuthorInput {
@@ -91,7 +93,7 @@ export async function authorAcceptance(o: AuthorInput): Promise<AuthorRun> {
   await cloneAt(o.baseGit, o.baseSha, dir);
   if (o.setupFirst && o.profile.setup.length > 0) {
     const setup = await runSetup(new HostBench(dir, o.profile.env, o.agentServices ?? undefined), o.profile, { artifacts: o.artifacts, rel: 'author', signal: o.signal });
-    if (setup.some((c) => c.status !== 'passed')) return { checks: [], costUsd: 0, note: 'setup failed in the acceptance author\'s copy of the repository' };
+    if (setup.some((c) => c.status !== 'passed')) return { checks: [], costUsd: 0, failure: 'infra', note: 'setup failed in the acceptance author\'s copy of the repository' };
   }
   const before = await changedPaths(o.baseGit, dir, o.baseSha);
 
@@ -108,8 +110,8 @@ export async function authorAcceptance(o: AuthorInput): Promise<AuthorRun> {
   ].join('\n');
   const res = await o.agent.run({ prompt, cwd: dir, model: o.model, maxTurns: o.maxTurns, timeoutMs: o.timeoutMs, maxBudgetUsd: o.maxBudgetUsd, allowedTools: CODER_TOOLS, disallowedTools: CODER_DENIED, permissionMode: 'acceptEdits', env: o.agentEnv, logFile: join(o.artifacts, 'author', 'logs', 'agent.jsonl'), signal: o.signal });
   const costUsd = res.costUsd ?? 0;
-  if (res.aborted || res.timedOut) return { checks: [], costUsd, note: 'the acceptance author ran out of time' };
-  if (!res.ok && res.subtype !== 'error_max_turns') return { checks: [], costUsd, note: `the acceptance author run failed: ${scrub(res.error ?? res.subtype).slice(0, 200)}` };
+  if (res.aborted || res.timedOut) return { checks: [], costUsd, failure: 'infra', note: 'the acceptance author ran out of time' };
+  if (!res.ok && res.subtype !== 'error_max_turns') return { checks: [], costUsd, failure: res.subtype === 'error_max_budget_usd' ? 'budget' : 'infra', note: `the acceptance author run failed: ${scrub(res.error ?? res.subtype).slice(0, 200)}` };
 
   // What the author left behind is untrusted. Only new, plain, modest test files are taken; nothing else it did counts.
   const titles = titlesFrom(dir);
@@ -148,6 +150,7 @@ export async function authorAcceptance(o: AuthorInput): Promise<AuthorRun> {
       else if (r.code === 126 || r.code === 127) c.reason = 'the test command could not be started';
       // pytest: 1 is "tests failed"; 2 to 5 mean the file could not be collected, a usage error, or no tests.
       else if (runner === 'pytest' && r.code !== 1) c.reason = `it could not be loaded or holds no tests (pytest exit ${r.code})`;
+      else if (!reportedFailedTest(`${r.stdout}\n${r.stderr}`, c.path, runner)) c.reason = `the output shows no test that ran and failed (exit ${r.code})`;
       else {
         c.kept = true;
         c.reason = `fails on the base commit (exit ${r.code}), as a check of missing behaviour should`;

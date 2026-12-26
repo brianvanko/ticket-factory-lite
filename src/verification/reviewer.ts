@@ -148,6 +148,8 @@ export interface ReviewRun {
   attempts: number;
   costUsd: number;
   error?: string;
+  /** Set when the reviewer itself did not finish, as opposed to answering with a review that cannot be used. */
+  failure?: 'infra' | 'timeout' | 'budget';
 }
 
 /**
@@ -159,7 +161,11 @@ export async function runReview(agent: AgentRunner, root: string, input: ReviewI
   let costUsd = 0;
   let checked: CheckedReview = { valid: false, passed: false, review: null, problems: ['the review did not run'] };
   let error: string | undefined;
+  let failure: ReviewRun['failure'];
+  // Both attempts share one cap. A run that did not report its cost counts as the whole of what it was given.
+  let budgetLeft = input.maxBudgetUsd;
   for (let attempt = 1; attempt <= 2; attempt++) {
+    if (budgetLeft !== undefined && budgetLeft < 0.005) return { checked, attempts: attempt - 1, costUsd, error, failure: 'budget' };
     const note = attempt === 1 ? '' : `\n\n## Your previous review was discarded\n\n${checked.problems.join('; ')}. Write it again and fix exactly that.`;
     const res: ClaudeResult = await agent.run({
       prompt: reviewPrompt(root, input) + note,
@@ -167,7 +173,7 @@ export async function runReview(agent: AgentRunner, root: string, input: ReviewI
       model: input.model,
       maxTurns: input.maxTurns,
       timeoutMs: input.timeoutMs,
-      maxBudgetUsd: input.maxBudgetUsd,
+      maxBudgetUsd: budgetLeft,
       allowedTools: REVIEWER_TOOLS,
       disallowedTools: REVIEWER_DENIED,
       permissionMode: 'dontAsk',
@@ -177,16 +183,21 @@ export async function runReview(agent: AgentRunner, root: string, input: ReviewI
       signal: input.signal,
     });
     costUsd += res.costUsd ?? 0;
+    if (budgetLeft !== undefined) budgetLeft -= res.costUsd ?? budgetLeft;
+    failure = undefined;
     if (!res.ok) {
       error = scrub(res.error ?? 'the reviewer run failed');
       checked = { valid: false, passed: false, review: null, problems: [`the reviewer run failed: ${error}`] };
-      if (res.timedOut || res.aborted) return { checked, attempts: attempt, costUsd, error };
+      if (res.timedOut || res.aborted) return { checked, attempts: attempt, costUsd, error, failure: 'timeout' };
+      if (res.subtype === 'error_max_budget_usd') return { checked, attempts: attempt, costUsd, error, failure: 'budget' };
+      // Running out of turns is the reviewer not reaching a verdict; anything else is the model or the CLI failing.
+      if (res.subtype !== 'error_max_turns') failure = 'infra';
       continue;
     }
     checked = checkReview(res.structured ?? extractJson(res.resultText), passed);
     if (checked.valid) return { checked, attempts: attempt, costUsd };
   }
-  return { checked, attempts: 2, costUsd, error };
+  return { checked, attempts: 2, costUsd, error, ...(failure ? { failure } : {}) };
 }
 
 /** What the coder is told after a review that asked for changes. Model text, so it is trimmed and framed as requests. */

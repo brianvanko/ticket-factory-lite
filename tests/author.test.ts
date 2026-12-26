@@ -4,14 +4,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Task } from '../src/config.js';
 import { runFactory, type RunOptions } from '../src/factory.js';
 import { planForCoder } from '../src/plan.js';
-import { mergeSealed, sealedFeedback } from '../src/verification/acceptance.js';
+import { mergeSealed, reportedFailedTest, sealedFeedback, testFilesOf, type TestRunner } from '../src/verification/acceptance.js';
 import { cleanupTemps, FakeAgent, FakeHost, makeFactory, makeRemote, tempDir } from './helpers.js';
 
 afterEach(cleanupTemps);
 
 const TASK: Task = { id: 'APP-7', source: 'jira', title: 'Refuse empty input', description: 'app.txt must say fixed and must handle empty input.', acceptanceCriteria: ['app.txt says fixed', 'empty input is handled'], comments: [], fields: {}, projectKey: 'APP' };
 // A tiny repository whose "tests" are shell scripts: each named file is run, and the runner prints what it ran.
-const FILES = { 'app.txt': 'broken\n', 'tests/existing.sh': 'true\n', 'run-tests.sh': 'for f in "$@"; do sh "$f" || exit 1; echo "ran $f"; done\n' };
+const FILES = { 'app.txt': 'broken\n', 'tests/existing.sh': 'true\n', 'run-tests.sh': 'for f in "$@"; do sh "$f" || { echo "not ok 1 - check"; exit 1; }; echo "ran $f"; done\n' };
 const PROFILE = 'verification:\n  - grep -q fixed app.txt\ntestFiles: sh run-tests.sh\npolicy: { testPaths: ["tests/**"] }\n';
 const fix = (cwd: string, round: number): void => writeFileSync(join(cwd, 'app.txt'), round === 0 ? 'fixed\n' : 'fixed\nhandles-empty\n');
 const check = (cwd: string, name: string, body: string): void => {
@@ -131,7 +131,7 @@ describe('the acceptance author', () => {
 
   it('with pytest, a file that cannot be loaded is thrown away instead of blocking every attempt', async () => {
     // A stand-in pytest: exit 2 for a file that "cannot be collected", 1 for a failing test, 0 for a passing one.
-    const files = { 'app.txt': 'broken\n', 'pytest.sh': 'for f in "$@"; do case "$f" in -v) ;; *) if grep -q "import missing" "$f"; then exit 2; fi; if grep -q fixed app.txt; then echo "$f::test_x PASSED"; else exit 1; fi;; esac; done\n' };
+    const files = { 'app.txt': 'broken\n', 'pytest.sh': 'for f in "$@"; do case "$f" in -v) ;; *) if grep -q "import missing" "$f"; then exit 2; fi; if grep -q fixed app.txt; then echo "$f::test_x PASSED"; else echo "1 failed"; exit 1; fi;; esac; done\n' };
     const { go } = setup({
       files,
       profile: 'verification:\n  - grep -q fixed app.txt\ntestFiles: sh pytest.sh\npolicy: { testPaths: ["tests/**"] }\n',
@@ -167,6 +167,57 @@ describe('the acceptance author', () => {
     const r2 = await off.go({ plan: false, acceptanceAuthor: false });
     expect(off.agent.authorRuns).toHaveLength(0);
     expect(r2.report.generatedAcceptance).toBeUndefined();
+  });
+
+  it('with node --test, keeps only a file in which a test ran and failed', async () => {
+    const { go } = setup({
+      profile: 'verification:\n  - grep -q fixed app.txt\ntestFiles: node --test\npolicy: { testPaths: ["tests/**"] }\n',
+      author: (cwd) => {
+        check(cwd, 'helper.js', 'throw new Error("needs a caller");\n');
+        check(cwd, 'broken.test.js', 'const x = (;\n');
+        check(cwd, 'real.test.js', "const test = require('node:test'); const fs = require('node:fs'); test('says fixed', () => { if (!fs.readFileSync('app.txt', 'utf8').includes('fixed')) throw new Error('not yet'); });\n");
+      },
+    });
+    const { report } = await go({ plan: false });
+    expect(report.generatedAcceptance!.checks.map((c) => [c.path, c.kept])).toEqual([['tests/broken.test.js', false], ['tests/helper.js', false], ['tests/real.test.js', true]]);
+    expect(report.status).toBe('succeeded');
+  });
+
+  it.each([
+    ['ran out of time', { ok: false, timedOut: true, subtype: 'none' }, 'infra_error'],
+    ['failed', { ok: false, subtype: 'error_during_execution' }, 'infra_error'],
+    ['hit its budget', { ok: false, subtype: 'error_max_budget_usd' }, 'budget_exceeded'],
+  ] as const)('an author that %s stops the run, unless the step is switched off', async (_what, result, status) => {
+    const run = setup({ author: () => result });
+    const r = await run.go({ plan: false });
+    expect(r.report.status).toBe(status);
+    expect(run.agent.coderRuns).toHaveLength(0);
+    expect(run.host.opened).toHaveLength(0);
+    expect((await setup({ author: () => result }).go({ plan: false, acceptanceAuthor: false })).report.status).toBe('succeeded');
+  });
+
+  it('reads an executed failure from each runner, and nothing from a load error', () => {
+    const cases: [TestRunner, string, string][] = [
+      ['vitest', '      Tests  1 failed | 2 passed (3)', ' ❯ tests/a.test.ts (0 test)\n Test Files  1 failed (1)\n      Tests  no tests'],
+      ['jest', 'Tests:       1 failed, 1 total', 'Test suite failed to run\nTests:       0 total'],
+      ['pytest', '==== 1 failed in 0.02s ====', '==== 1 error in 0.02s ===='],
+      ['gotest', '--- FAIL: TestX (0.00s)', 'FAIL ./x [build failed]'],
+      ['node-test', 'not ok 1 - adds', 'not ok 1 - /tmp/w/tests/a.test.ts'],
+      [null, '  1 failing', 'sh: syntax error'],
+    ];
+    for (const [runner, ran, notRun] of cases) {
+      expect(reportedFailedTest(ran, 'tests/a.test.ts', runner), `${runner} ran`).toBe(true);
+      expect(reportedFailedTest(notRun, 'tests/a.test.ts', runner), `${runner} not run`).toBe(false);
+    }
+  });
+
+  it('tells test files from the fixtures and helpers beside them', () => {
+    const names = (rels: string[], runner: TestRunner): string[] => testFilesOf(rels.map((rel) => ({ rel })), runner).map((f) => f.rel);
+    expect(names(['t/a.test.ts', 't/helper.ts', 't/data.json'], 'vitest')).toEqual(['t/a.test.ts']);
+    expect(names(['tests/test_a.py', 'tests/conftest.py'], 'pytest')).toEqual(['tests/test_a.py']);
+    // A repository's own naming convention: nothing is dropped but data.
+    expect(names(['checks/a.ts', 'checks/a.snap', 'checks/fixtures/x.ts'], 'vitest')).toEqual(['checks/a.ts']);
+    expect(names(['p/a_test.go', 'p/helper.go'], 'gotest')).toEqual(['p/a_test.go', 'p/helper.go']);
   });
 
   it('a repository with no testFiles command gets a note instead of an author run', async () => {

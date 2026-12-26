@@ -3,7 +3,7 @@
 // through AgentRunner. State is in memory and in one temporary folder that is deleted at the end.
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { CODER_DENIED, CODER_TOOLS, modelAuthKind, type AgentRunner, type ClaudeResult } from './claude.js';
+import { CODER_DENIED, CODER_TOOLS, modelAuthKind, type AgentRunner } from './claude.js';
 import { baseBranchAllowed, ConfigError, loadProfile, profileCommands, remoteUrl, resolveRepository, type FactoryConfig, type Profile, type RepoEntry, type Task } from './config.js';
 import { BranchError, buildCandidate, capturePatch, changedFiles, changedPaths, cloneAt, featureBranch, fetchBase, FEATURE_PREFIX, newRunId, pushEvidence, pushNewBranch, remoteBranches, RemoteError, selectBaseBranch, type GitAuth } from './git.js';
 import { touchesUi } from './diagram.js';
@@ -183,9 +183,22 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
   const timeoutMs = (opts.timeoutMinutes ?? registry.limits.timeoutMinutes) * 60_000;
   const timer = setTimeout(() => deadline.abort(), timeoutMs);
   const remainingMs = (): number => Math.max(1000, started + timeoutMs - Date.now());
-  const spent = (r: ClaudeResult | { costUsd: number | null }): void => void (report.costUsd += r.costUsd ?? 0);
   const overBudget = (): boolean => budget !== undefined && report.costUsd >= budget;
   const budgetLeft = (): number | undefined => (budget === undefined ? undefined : Math.max(0.01, budget - report.costUsd));
+  const UNREPORTED = 'An agent run ended without reporting its cost.';
+  // Every agent run goes through here, so the budget is counted in one place, retries included.
+  const agent: AgentRunner = {
+    run: async (req) => {
+      const remaining = budget === undefined ? undefined : budget - report.costUsd;
+      if (remaining !== undefined && remaining < 0.005) return { ok: false, exitCode: 0, timedOut: false, aborted: false, costUsd: 0, turns: 0, durationMs: 0, subtype: 'error_max_budget_usd', resultText: '', error: 'the run has no budget left', permissionDenials: 0 };
+      const cap = remaining === undefined ? undefined : Math.max(0.01, Math.min(remaining, req.maxBudgetUsd ?? remaining));
+      const res = await deps.agent.run({ ...req, maxBudgetUsd: cap });
+      // A run that died or was stopped may have spent all it was allowed to. Counting it as free would let a run overspend.
+      report.costUsd += res.costUsd ?? cap ?? 0;
+      if (res.costUsd === null && !report.notes.some((n) => n.startsWith(UNREPORTED))) report.notes.push(`${UNREPORTED} ${cap === undefined ? 'The total cost is incomplete.' : 'It is counted at the most it was allowed to spend.'}`);
+      return res;
+    },
+  };
 
   let runDir: string | null = null;
   let patchText: string | undefined;
@@ -341,8 +354,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     let plan: Plan | null = null;
     if (opts.plan ?? registry.agent.plan) {
       log('planning');
-      const p = await runPlanner(deps.agent, root, { task, cwd: workspace, model, maxTurns: Math.min(registry.agent.maxTurns, 30), timeoutMs: Math.min(10 * 60_000, remainingMs()), maxBudgetUsd: budgetLeft(), logFile: join(artifactsDir, 'plan', 'logs', 'planner.jsonl'), signal: deadline.signal });
-      report.costUsd += p.costUsd;
+      const p = await runPlanner(agent, root, { task, cwd: workspace, model, maxTurns: Math.min(registry.agent.maxTurns, 30), timeoutMs: Math.min(10 * 60_000, remainingMs()), maxBudgetUsd: budget === undefined ? undefined : budget / 4, logFile: join(artifactsDir, 'plan', 'logs', 'planner.jsonl'), signal: deadline.signal });
       plan = p.plan;
       if (p.plan) report.plan = p.plan;
       else report.notes.push(`There is no plan: ${p.problem}. The coder worked from the task alone.`);
@@ -353,14 +365,18 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     if (wantAuthor && baseBench && !deadline.signal.aborted) {
       log('writing acceptance checks from the task, before any code');
       const a = await authorAcceptance({
-        agent: deps.agent, root, task, profile, baseGit, baseSha, runDir, artifacts: artifactsDir,
+        agent, root, task, profile, baseGit, baseSha, runDir, artifacts: artifactsDir,
         testPaths: rules.testPaths, protectedPaths: rules.protectedPaths, setupFirst: registry.agent.mode === 'host', baseBench, agentEnv: agentEnvExtra, agentServices,
         model, maxTurns: registry.agent.maxTurns, timeoutMs: Math.min(registry.agent.timeoutMinutes * 60_000, remainingMs()), maxBudgetUsd: budgetLeft(), signal: deadline.signal,
       });
-      report.costUsd += a.costUsd;
       generated = a.checks;
       report.generatedAcceptance = { checks: a.checks.map(({ dir: _dir, ...c }) => c), ...(a.note ? { note: a.note } : {}) };
       log(`acceptance checks: ${a.checks.filter((c) => c.kept).length} kept, ${a.checks.filter((c) => !c.kept).length} thrown away${a.note ? ` (${a.note})` : ''}`);
+      // A gate that was asked for and could not be made is not skipped: the run stops unless the step is switched off.
+      if (a.failure && !deadline.signal.aborted) {
+        finish(a.failure === 'budget' ? 'budget_exceeded' : 'infra_error', `No acceptance checks could be written: ${a.note}. No change was made. Run again, or switch the acceptance author off (agent.acceptanceAuthor: false) to run without that gate.`);
+        return await done();
+      }
     }
     // The clean copy of the base has done its work.
     await baseBench?.stop();
@@ -380,7 +396,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       const rel = `round-${n}`;
       report.repairAttempts = n;
       log(n === 0 ? 'round 0: implementing' : `round ${n}: repair attempt ${n} of ${repairLimit}`);
-      const res = await deps.agent.run({
+      const res = await agent.run({
         prompt: coderPrompt(root, task, profile, skills.installed, n, feedback, plan, agentServices !== null),
         cwd: workspace,
         model,
@@ -394,7 +410,6 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
         logFile: join(artifactsDir, rel, 'logs', 'agent.jsonl'),
         signal: deadline.signal,
       });
-      spent(res);
       const round: RoundRecord = {
         n,
         agent: { ok: res.ok, costUsd: res.costUsd, turns: res.turns, durationMs: res.durationMs, subtype: res.subtype, error: res.error, summary: scrub(res.resultText).slice(0, 4000) },
@@ -449,92 +464,143 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       const candidate = join(runDir, `candidate-${n}`);
       const sha = await buildCandidate({ baseGit, baseSha, patch: verdict.canonicalPatch, dest: candidate, branch, message: `${task.id}: ${task.title}`.slice(0, 200) });
       round.candidateSha = sha;
-      const ctx = { artifacts: artifactsDir, rel, signal: deadline.signal };
-      const parts: string[] = [];
-      const bench = makeBench(candidate);
-      let app: AppState | undefined;
-      let visible: JourneySetResult | undefined;
-      let hidden: JourneySetResult | undefined;
-      let hiddenCount = 0;
-      let failedAt: GateSummary['name'] | null = null;
-      try {
-        log(`round ${n}: deterministic verification`);
-        round.setup = await runSetup(bench, profile, ctx);
-        const setupFailed = mandatoryFailures(round.setup);
-        if (setupFailed.length > 0) {
-          gate('setup', 'failed', `\`${setupFailed[0]!.command}\` ${setupFailed[0]!.status.replace(/_/g, ' ')}`);
-          parts.push('Setup failed on a clean copy of your change:', ...checkFeedback(round.setup));
-          failedAt = 'setup';
-        } else {
-          gate('setup', 'passed', `${round.setup.length} command(s)`);
-          round.checks = await runVerification(bench, profile, ctx);
-          const failed = mandatoryFailures(round.checks);
-          if (failed.length > 0) {
-            gate('deterministic', failed.every((c) => c.status === 'could_not_run') ? 'could_not_run' : 'failed', `${failed.length} of ${round.checks.filter((c) => c.mandatory).length} mandatory command(s) did not pass: ${failed.map((c) => `\`${c.command}\``).join(', ')}`);
-            parts.push('These commands did not pass on a clean copy of your change:', ...checkFeedback(round.checks));
-            failedAt = 'deterministic';
-          } else gate('deterministic', 'passed', `${round.checks.filter((c) => c.status === 'passed').length} of ${round.checks.length} command(s) passed`);
+
+      // Every gate that runs the candidate. `infra` says why a gate could not be judged for a reason no coder can repair.
+      const verify = async (dir: string, rel: string, suffix: string): Promise<{ failedAt: GateSummary['name'] | null; parts: string[]; infra: string | null }> => {
+        const ctx = { artifacts: artifactsDir, rel, signal: deadline.signal };
+        const parts: string[] = [];
+        let infra: string | null = null;
+        const bench = makeBench(dir);
+        let app: AppState | undefined;
+        let appExited = false;
+        let visible: JourneySetResult | undefined;
+        let hidden: JourneySetResult | undefined;
+        let hiddenCount = 0;
+        let failedAt: GateSummary['name'] | null = null;
+        const notStarted = (checks: Check[]): boolean => mandatoryFailures(checks).every((c) => c.status === 'could_not_run');
+        const named = (checks: Check[]): string => mandatoryFailures(checks).map((c) => `\`${c.command}\`${c.note ? ` (${c.note})` : ''}`).join(', ');
+        try {
+          log(`round ${n}: deterministic verification`);
+          round.setup = await runSetup(bench, profile, ctx);
+          const setupFailed = mandatoryFailures(round.setup);
+          if (setupFailed.length > 0) {
+            gate('setup', notStarted(round.setup) ? 'could_not_run' : 'failed', `\`${setupFailed[0]!.command}\` ${setupFailed[0]!.status.replace(/_/g, ' ')}`);
+            parts.push('Setup failed on a clean copy of your change:', ...checkFeedback(round.setup));
+            failedAt = 'setup';
+            if (notStarted(round.setup)) infra = `setup could not run: ${named(round.setup)}`;
+          } else {
+            gate('setup', 'passed', `${round.setup.length} command(s)`);
+            round.checks = await runVerification(bench, profile, ctx);
+            const failed = mandatoryFailures(round.checks);
+            if (failed.length > 0) {
+              gate('deterministic', notStarted(round.checks) ? 'could_not_run' : 'failed', `${failed.length} of ${round.checks.filter((c) => c.mandatory).length} mandatory command(s) did not pass: ${failed.map((c) => `\`${c.command}\``).join(', ')}`);
+              parts.push('These commands did not pass on a clean copy of your change:', ...checkFeedback(round.checks));
+              failedAt = 'deterministic';
+              if (notStarted(round.checks)) infra = `verification could not run: ${named(round.checks)}`;
+            } else gate('deterministic', 'passed', `${round.checks.filter((c) => c.status === 'passed').length} of ${round.checks.length} command(s) passed`);
+          }
+
+          if (!failedAt) {
+            // Black box: the application is started and driven from outside. Hidden journeys use the same running application.
+            if (profile.start) {
+              log(`round ${n}: starting the application`);
+              app = await startApp(bench, profile, artifactsDir, rel, deadline.signal);
+              visible = await runJourneySet(bench, profile, app, visibleJourneys, { artifacts: artifactsDir, capturesRel: join(rel, 'blackbox'), signal: deadline.signal });
+            } else visible = await runJourneySet(bench, profile, { ready: false, detail: 'no start command', baseUrl: '', log: '', durationMs: 0 }, visibleJourneys, { artifacts: artifactsDir, signal: deadline.signal });
+            round.blackbox = judgeBlackbox(profile, app, visible);
+            const bb = round.blackbox;
+            gate('blackbox', bb.status === 'not_configured' ? 'not_configured' : bb.status, bb.detail);
+            if (bb.status !== 'failed' && bb.status !== 'could_not_run' && acc.journeyDirs.length > 0) {
+              const staged = join(runDir!, `hidden-${n}${suffix}`);
+              hiddenCount = stageHiddenJourneys(acc.journeyDirs, staged);
+              // No captures folder: nothing about a hidden case is written anywhere.
+              hidden = await runJourneySet(bench, profile, app ?? { ready: false, detail: 'the profile has no start command', baseUrl: '', log: '', durationMs: 0 }, staged, { artifacts: artifactsDir, signal: deadline.signal });
+            }
+            // An application that the change crashes, at start or under a journey, is for the coder to repair.
+            if (app?.ready && (bb.status === 'could_not_run' || hidden?.status === 'could_not_run')) appExited = (await bench.probe(profile.readiness?.url ?? app.baseUrl)).exited;
+            if (bb.status === 'failed' || bb.status === 'could_not_run') {
+              failedAt = 'blackbox';
+              parts.push(`Black-box verification ${bb.status === 'failed' ? 'failed' : 'could not run'}: ${bb.detail}`, ...(bb.journeys?.results ?? []).filter((r) => !r.passed).flatMap((r) => [`- ${r.name}: ${r.failures.join('; ')}`, ...(r.observed.length ? [`  seen in the browser: ${r.observed.slice(0, 5).join('; ')}`] : [])]));
+              const neverAnswered = app !== undefined && !app.ready && app.baseUrl !== '';
+              if (bb.status === 'could_not_run' && !neverAnswered && !appExited) infra = `black-box verification could not run: ${bb.detail}`;
+            }
+            if (app) await bench.appLog(join(artifactsDir, app.log));
+          }
+        } finally {
+          await bench.stop();
         }
 
         if (!failedAt) {
-          // Black box: the application is started and driven from outside. Hidden journeys use the same running application.
-          if (profile.start) {
-            log(`round ${n}: starting the application`);
-            app = await startApp(bench, profile, artifactsDir, rel, deadline.signal);
-            visible = await runJourneySet(bench, profile, app, visibleJourneys, { artifacts: artifactsDir, capturesRel: join(rel, 'blackbox'), signal: deadline.signal });
-          } else visible = await runJourneySet(bench, profile, { ready: false, detail: 'no start command', baseUrl: '', log: '', durationMs: 0 }, visibleJourneys, { artifacts: artifactsDir, signal: deadline.signal });
-          round.blackbox = judgeBlackbox(profile, app, visible);
-          const bb = round.blackbox;
-          gate('blackbox', bb.status === 'not_configured' ? 'not_configured' : bb.status, bb.detail);
-          if (bb.status === 'failed' || bb.status === 'could_not_run') {
-            failedAt = 'blackbox';
-            parts.push(`Black-box verification ${bb.status === 'failed' ? 'failed' : 'could not run'}: ${bb.detail}`, ...(bb.journeys?.results ?? []).filter((r) => !r.passed).flatMap((r) => [`- ${r.name}: ${r.failures.join('; ')}`, ...(r.observed.length ? [`  seen in the browser: ${r.observed.slice(0, 5).join('; ')}`] : [])]));
-          } else if (acc.journeyDirs.length > 0) {
-            const staged = join(runDir, `hidden-${n}`);
-            hiddenCount = stageHiddenJourneys(acc.journeyDirs, staged);
-            // No captures folder: nothing about a hidden case is written anywhere.
-            hidden = await runJourneySet(bench, profile, app ?? { ready: false, detail: 'the profile has no start command', baseUrl: '', log: '', durationMs: 0 }, staged, { artifacts: artifactsDir, signal: deadline.signal });
+          // Hidden test files run on their own fresh copy, set up before the tests are present and off the network where possible.
+          let overlay: OverlayOutcome[] = [];
+          if (overlayGroups.length > 0) {
+            log(`round ${n}: hidden acceptance tests`);
+            const copy = join(runDir!, `acceptance-${n}${suffix}`);
+            await cloneAt(candidate, sha, copy);
+            const b = makeBench(copy);
+            try {
+              overlay = await runOverlayGroups(b, profile, overlayGroups, deadline.signal);
+              round.acceptanceIsolated = overlay.every((x) => x.isolated);
+              // Which generated checks passed in this round, for the pull request. Person-written cases are never named.
+              round.generatedResults = overlay.filter((x) => x.title).map((x) => ({ title: x.title!, passed: x.passed, detail: x.detail }));
+            } finally {
+              await b.stop();
+            }
           }
-          if (app) await bench.appLog(join(artifactsDir, app.log));
+          const sealed = mergeSealed(hidden, hiddenCount, overlay);
+          round.acceptance = sealed;
+          if (sealed.status === 'none') {
+            if (profile.acceptance.required) {
+              gate('acceptance', 'could_not_run', 'the profile requires hidden acceptance cases and none exist for this task');
+              failedAt = 'acceptance';
+            } else gate('acceptance', 'not_configured', 'no hidden acceptance cases exist for this task');
+          } else if (sealed.status === 'passed') gate('acceptance', 'passed', `${sealed.passed} of ${sealed.total} hidden case(s) passed`);
+          else {
+            gate('acceptance', sealed.status === 'failed' ? 'failed' : 'could_not_run', sealed.status === 'failed' ? `${sealed.failedCases.length} of ${sealed.total} hidden case(s) failed` : `did not run: ${sealed.reason ?? ''}`);
+            parts.push(sealedFeedback(sealed));
+            failedAt = 'acceptance';
+            const broken = (hidden?.status === 'could_not_run' && !appExited) || overlay.some((o) => o.passed === null && !o.timedOut);
+            if (sealed.status === 'did_not_run' && broken) infra = `hidden acceptance could not run: ${sealed.reason ?? 'unknown reason'}`;
+          }
         }
-      } finally {
-        await bench.stop();
-      }
+        return { failedAt, parts, infra };
+      };
 
-      if (!failedAt) {
-        // Hidden test files run on their own fresh copy, set up before the tests are present and off the network where possible.
-        let overlay: OverlayOutcome[] = [];
-        if (overlayGroups.length > 0) {
-          log(`round ${n}: hidden acceptance tests`);
-          const copy = join(runDir, `acceptance-${n}`);
-          await cloneAt(candidate, sha, copy);
-          const b = makeBench(copy);
-          try {
-            overlay = await runOverlayGroups(b, profile, overlayGroups, deadline.signal);
-            round.acceptanceIsolated = overlay.every((x) => x.isolated);
-            // Which generated checks passed in this round, for the pull request. Person-written cases are never named.
-            round.generatedResults = overlay.filter((x) => x.title).map((x) => ({ title: x.title!, passed: x.passed, detail: x.detail }));
-          } finally {
-            await b.stop();
-          }
+      // A container, a service or a browser can fail on its own. The same candidate is tried once more on a fresh copy,
+      // without the coder; if it still cannot be judged, that is the infrastructure's failure and not the change's.
+      const attempt = async (dir: string, rel: string, suffix: string): ReturnType<typeof verify> => {
+        try {
+          return await verify(dir, rel, suffix);
+        } catch (err) {
+          return { failedAt: 'setup', parts: [], infra: text(err) };
         }
-        const sealed = mergeSealed(hidden, hiddenCount, overlay);
-        round.acceptance = sealed;
-        if (sealed.status === 'none') {
-          if (profile.acceptance.required) {
-            gate('acceptance', 'could_not_run', 'the profile requires hidden acceptance cases and none exist for this task');
-            // No agent can repair this: a person has to write the cases.
-            later('acceptance');
-            finish('verification_failed', `Hidden acceptance cases are required for ${repo.key} and none exist for ${task.id}. Add them under acceptance/${repo.key}/${task.id}/ and run again.`);
-            return await done();
-          }
-          gate('acceptance', 'not_configured', 'no hidden acceptance cases exist for this task');
-        } else if (sealed.status === 'passed') gate('acceptance', 'passed', `${sealed.passed} of ${sealed.total} hidden case(s) passed`);
-        else {
-          gate('acceptance', sealed.status === 'failed' ? 'failed' : 'could_not_run', sealed.status === 'failed' ? `${sealed.failedCases.length} of ${sealed.total} hidden case(s) failed` : `did not run: ${sealed.reason ?? ''}`);
-          parts.push(sealedFeedback(sealed));
-          failedAt = 'acceptance';
-        }
+      };
+      const gatesBefore = round.gates.length;
+      let outcome = await attempt(candidate, rel, '');
+      if (outcome.infra && !deadline.signal.aborted) {
+        report.notes.push(`Round ${n}: ${outcome.infra}. The same change was verified once more.`);
+        round.gates.length = gatesBefore;
+        Object.assign(round, { setup: [], checks: [], blackbox: undefined, acceptance: undefined, acceptanceIsolated: undefined, generatedResults: undefined });
+        const again = join(runDir, `candidate-${n}-retry`);
+        await cloneAt(candidate, sha, again);
+        outcome = await attempt(again, join(rel, 'retry'), '-retry');
+      }
+      if (deadline.signal.aborted) break;
+      const { parts, infra } = outcome;
+      let { failedAt } = outcome;
+      if (infra) {
+        // A bench that threw recorded no gate of its own: it is the first one this round does not have yet.
+        const missing = (['setup', 'deterministic', 'blackbox', 'acceptance', 'review'] as const).find((g) => !round.gates.some((x) => x.name === g));
+        if (!round.gates.some((g) => g.status === 'could_not_run') && missing) gate(missing, 'could_not_run', infra);
+        later(round.gates[round.gates.length - 1]!.name);
+        finish('infra_error', `Verification could not run, twice, on the same change: ${infra}. No repair was attempted.`);
+        return await done();
+      }
+      if (failedAt === 'acceptance' && round.acceptance?.status === 'none') {
+        // No agent can repair this: a person has to write the cases.
+        later('acceptance');
+        finish('verification_failed', `Hidden acceptance cases are required for ${repo.key} and none exist for ${task.id}. Add them under acceptance/${repo.key}/${task.id}/ and run again.`);
+        return await done();
       }
 
       if (!failedAt && profile.review.required) {
@@ -546,7 +612,7 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
           ...(round.blackbox ? [`Black-box verification ${round.blackbox.status.replace(/_/g, ' ')}: ${round.blackbox.detail}`, ...(round.blackbox.journeys?.results ?? []).map((r) => `${r.passed ? 'passed' : 'failed'}: ${r.name}${r.observed.length ? ` (seen: ${r.observed.slice(0, 3).join('; ')})` : ''}`)] : []),
           ...(round.acceptance && round.acceptance.status !== 'none' ? [`Hidden acceptance cases: ${round.acceptance.passed} of ${round.acceptance.total} passed`] : []),
         ];
-        const rv = await runReview(deps.agent, root, {
+        const rv = await runReview(agent, root, {
           task,
           cwd: reviewDir,
           diff: verdict.canonicalPatch,
@@ -559,7 +625,6 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
           logFile: join(artifactsDir, rel, 'logs', 'reviewer.jsonl'),
           signal: deadline.signal,
         });
-        report.costUsd += rv.costUsd;
         round.review = { ...rv.checked, attempts: rv.attempts };
         if (deadline.signal.aborted) break;
         // Whatever the reviewer did, the commit that was verified is the one that is published.
@@ -567,7 +632,8 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
         if (after.length > 0) report.notes.push('The reviewer checkout moved off the verified commit; it was discarded. The published commit is unaffected.');
         if (!rv.checked.valid) {
           gate('review', 'could_not_run', rv.checked.problems.join('; '));
-          finish('verification_failed', `The independent review is mandatory and could not be completed: ${rv.checked.problems.join('; ')}`);
+          const status = rv.failure === 'budget' ? 'budget_exceeded' : rv.failure === 'timeout' ? 'timeout' : rv.failure === 'infra' ? 'infra_error' : 'verification_failed';
+          finish(status, `The independent review is mandatory and could not be completed: ${rv.checked.problems.join('; ')}`);
           return await done();
         }
         if (rv.checked.passed) gate('review', 'passed', `approved, citing ${rv.checked.review!.reliedOn.join(', ')}`);

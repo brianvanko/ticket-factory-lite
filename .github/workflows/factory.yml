@@ -4,7 +4,7 @@
 #   workflow_dispatch     a person submits a task or a Jira key from the Actions tab (or `gh workflow run`)
 #   repository_dispatch   Jira Automation sends {"event_type": "factory-run", "client_payload": {"issue_key": "PROJ-123"}}
 #
-# Rules this file keeps (tests/workflow.test.ts checks them):
+# Rules this file keeps (tests/misc.test.ts checks them):
 #   - No `${{ }}` expression appears inside a `run:` script. Every input reaches a script through `env:`, as data.
 #   - The ticket's text is never an input. Jira Automation sends the key; the factory reads the ticket from Jira itself.
 #   - The job has no write permission to any repository. Access to target repositories comes from a GitHub App token that the
