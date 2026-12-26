@@ -55,6 +55,8 @@ permissions:
   # Lets a run ask GitHub for an identity token, which AWS exchanges for temporary Bedrock credentials. It grants no
   # access to this or any repository.
   id-token: write
+  # Read this repository's own workflow runs and artifacts, for the concurrency cap and the monthly limit.
+  actions: read
 
 # One active run per Jira ticket. A second trigger for the same ticket waits; it then finds the open PR and stops.
 # Manual tasks never wait for each other.
@@ -178,6 +180,7 @@ jobs:
           GH_APP_ID: ${{ vars.FACTORY_GH_APP_ID }}
           GH_APP_PRIVATE_KEY: ${{ secrets.FACTORY_GH_APP_PRIVATE_KEY }}
           FACTORY_GITHUB_TOKEN: ${{ secrets.FACTORY_GITHUB_TOKEN }}
+          FACTORY_ACTIONS_TOKEN: ${{ github.token }}
           JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
           JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
           JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
@@ -203,6 +206,29 @@ jobs:
           path: artifacts/run
           retention-days: 14
           if-no-files-found: warn
+
+      # What this attempt cost, kept in the artifact's name. No record means "unknown", which is counted at the run's
+      # whole budget. A run whose factory step never started cost nothing.
+      - name: Note the cost
+        id: spend
+        if: always()
+        env:
+          CENTS: ${{ steps.factory.outputs.spend_cents }}
+          OUTCOME: ${{ steps.factory.outcome }}
+        run: |
+          if [ "$OUTCOME" = "skipped" ] || [ -z "$OUTCOME" ]; then CENTS=0; fi
+          if printf '%s' "${CENTS:-}" | grep -Eq '^[0-9]{1,9}$'; then
+            echo "$CENTS" > "$RUNNER_TEMP/spend.txt"
+            echo "cents=$CENTS" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Keep the cost record
+        if: always() && steps.spend.outputs.cents != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfl-spend-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.spend.outputs.cents }}
+          path: ${{ runner.temp }}/spend.txt
+          retention-days: 40
 
       - name: Result
         if: always()

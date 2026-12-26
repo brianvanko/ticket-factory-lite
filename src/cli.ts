@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { HostClaude, type AgentRunner } from './claude.js';
 import { ConfigError, loadConfig, loadProfile, remoteUrl, resolveRepository, type Task } from './config.js';
 import { runFactory } from './factory.js';
+import { actionsContext, admit } from './limits.js';
 import { githubReporter, issueTask, reworkRequest, type Resume } from './triggers.js';
 import { gitAuth, gitEnv, newRunId, type GitAuth } from './git.js';
 import { GitHub, githubCredential, type GithubCredential } from './github.js';
@@ -143,6 +144,9 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
   let auth: GitAuth | undefined;
   let agent: AgentRunner | null = null;
   let dockerAgent: DockerClaude | null = null;
+  // What a CI system records as this run's cost, for the monthly limit. Unknown (nothing written) if the engine dies.
+  let engineStarted = false;
+  let spentUsd: number | null = null;
   try {
     // Read access to checks and job logs is asked for only for a repository that has the CI wait switched on.
     const extraPermissions: Record<string, 'read' | 'write'> = {
@@ -198,6 +202,23 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
     if (jiraWrites) reporter = jiraReporter(jiraClientFromEnv(registry.jira), task.id, runId, registry.jira, log);
     else if (task.source === 'jira') log('Jira writes are off for this run');
 
+    let budgetUsd = num(v.budget, 'budget');
+    const { maxConcurrentRuns, monthlyBudgetUsd } = registry.limits;
+    if (!dryRun && (maxConcurrentRuns !== undefined || monthlyBudgetUsd !== undefined)) {
+      if (process.env.GITHUB_ACTIONS !== 'true') log('the concurrency cap and the monthly limit are enforced in GitHub Actions only; this run is not counted');
+      else {
+        const admission = await admit(registry.limits, actionsContext(process.env), { budgetUsd, log });
+        log(admission.reason);
+        if (!admission.admitted) {
+          await reporter?.finished(false, `Ticket Factory Lite did not start: ${admission.reason}`);
+          if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'status=limit_reached\n');
+          return 1;
+        }
+        budgetUsd = admission.budgetUsd;
+      }
+    }
+
+    engineStarted = true;
     const result = await runFactory(
       {
         task,
@@ -208,7 +229,7 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
         localOnly,
         repairAttempts: num(v.repairs, 'repairs'),
         timeoutMinutes: num(v.timeout, 'timeout'),
-        budgetUsd: num(v.budget, 'budget'),
+        budgetUsd,
         model: v.model,
         artifactsDir: v.artifacts,
         acceptanceRoot: v.acceptance,
@@ -232,6 +253,7 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
       },
     );
     const r = result.report;
+    spentUsd = r.costUsd;
     console.log(readFileSync(join(result.artifactsDir, 'report.md'), 'utf8'));
     console.error(`[factory] report: ${join(result.artifactsDir, 'report.md')}`);
     // For a CI system: plain values, written to files it names. Nothing here is interpolated into a shell.
@@ -239,6 +261,8 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, readFileSync(join(result.artifactsDir, 'report.md'), 'utf8'));
     return result.exitCode;
   } finally {
+    const cost = engineStarted ? spentUsd : 0;
+    if (cost !== null && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `spend_cents=${Math.ceil(cost * 100)}\n`);
     await dockerAgent?.dispose().catch(() => undefined);
     await credential?.revoke().catch(() => undefined);
   }

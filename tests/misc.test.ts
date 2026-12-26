@@ -154,8 +154,8 @@ describe('the GitHub Actions workflow', () => {
     expect(wf.jobs.run['runs-on']).toBe('ubuntu-latest');
     expect(wf.concurrency.group).toContain('client_payload.issue_key');
     expect(wf.concurrency['cancel-in-progress']).toBe(false);
-    // id-token lets the run prove who it is to AWS; it is not access to any repository.
-    expect(wf.permissions).toEqual({ contents: 'read', 'id-token': 'write' });
+    // id-token lets the run prove who it is to AWS; it is not access to any repository. actions: read is for the limits.
+    expect(wf.permissions).toEqual({ contents: 'read', 'id-token': 'write', actions: 'read' });
   });
 
   it('uploads artifacts on success and on failure, and gives secrets only to the step that runs the factory', () => {

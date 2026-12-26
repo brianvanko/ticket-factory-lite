@@ -153,6 +153,14 @@ const RegistrySchema = z.object({
     repairAttempts: z.number().int().min(0).default(3),
     timeoutMinutes: z.number().positive().default(90),
     budgetUsd: z.number().positive().optional(),
+    /** Runs of the factory workflow at one time. Enforced in GitHub Actions only. Unset: no cap. */
+    maxConcurrentRuns: z.number().int().positive().optional(),
+    /** How long a run over the cap waits for a place before it is refused. */
+    queueMinutes: z.number().min(0).max(60).default(15),
+    /** Estimated model cost per calendar month (UTC), in GitHub Actions only. Needs budgetUsd. Unset: no limit. */
+    monthlyBudgetUsd: z.number().positive().optional(),
+    /** Ignore runs before this date (YYYY-MM-DD): for the month in which the limit is switched on. */
+    monthlySince: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'YYYY-MM-DD').optional(),
     /**
      * Before any agent runs, run the profile on the untouched base commit. If setup, a mandatory command, the application
      * start or a standing journey fails there, the run stops: no change could pass, so nothing is spent finding that out.

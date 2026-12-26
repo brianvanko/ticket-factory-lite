@@ -390,6 +390,34 @@ a timeout ends as `ci_unverified`, not success.
 - A log is untrusted text, written partly by the change itself. It is bounded, redacted and labelled for the coder,
   which holds no credential.
 
+## Limits across runs
+
+```yaml
+limits:
+  budgetUsd: 15            # per run; required by the monthly limit
+  maxConcurrentRuns: 3     # unset by default
+  queueMinutes: 15         # wait this long for a place, then refuse
+  monthlyBudgetUsd: 300    # unset by default; calendar month, UTC
+  # monthlySince: 2026-12-27   # the month you switch it on: earlier runs have no record and would count in full
+```
+
+There is no database, so the only memory is GitHub Actions: the factory counts its own workflow runs, and each run
+leaves a `tfl-spend-<run>-<attempt>-<cents>` artifact. A run with no record counts at its whole budget. If the history
+cannot be read, nothing starts.
+
+**These are guard rails, not guarantees.**
+
+- Only runs of this workflow are counted. Runs from a laptop or another CI system are not limited and not counted, and
+  neither is `onboard --agent`.
+- The money is Claude Code's own estimate, not your bill, and a run can overshoot its budget by one response.
+- The API is not transactional: runs that start at the same moment may not see each other yet, and a run that waited in
+  its per-ticket concurrency group can join a full house.
+- Anyone who can delete runs or artifacts, or edit the workflow or registry, can reset the count. Artifact retention
+  shorter than a month makes old runs count in full.
+- A run cancelled before it started a job is also counted in full. A re-run of a run from an earlier month is not.
+
+The only hard limit is at the provider: an Anthropic workspace spend limit, or AWS budgets and quotas. Set one.
+
 ## GitHub Issues intake
 
 Label an issue `factory` and the factory turns its title and body into a draft PR that says `Closes #<n>`. Comments are
