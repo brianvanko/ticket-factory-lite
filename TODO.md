@@ -9,8 +9,8 @@ pull request.
 The factory should use that result, not rebuild that environment.
 
 **What works today.** A draft pull request opened by the factory triggers the CI pipeline like any other pull
-request. The factory does not wait for the result, does not repair from it, and reports "succeeded" as soon as the pull
-request is open.
+request. With `ci.enabled` the factory waits for the result and repairs from it; without it, "succeeded" means the
+factory's own gates passed and the pull request is open.
 
 ### Rule for all of this work: the factory must not be able to harm the organization's pipelines
 
@@ -24,8 +24,8 @@ The factory is a guest in the organization's CI. Everything below is built insid
   anything is pushed (`.harness/**`, `.github/**`, Jenkins, GitLab and the others in `src/patch.ts`). Keep that list
   complete for the organization's CI, and do not add a flag that relaxes it.
 - **Bounded load.** One pull request per ticket, one ticket at a time per ticket key, and at most three repair pushes.
-  Add a limit on how many runs may be in flight across the organization, so a batch of labelled tickets cannot fill
-  the pipeline queue.
+  `limits.maxConcurrentRuns` caps the factory's own runs (in GitHub Actions, best effort), so a batch of labelled
+  tickets cannot fill the pipeline queue.
 - **Nothing that deploys.** Draft pull requests only; the factory never merges and never pushes to a branch that
   deploys. If the pipeline deploys pull requests to a shared environment, find out what a bad build could damage
   there (shared data, other teams' testing) before turning this on for that repository.
@@ -79,23 +79,13 @@ fail the base check for lack of local commands.
 - [ ] Which repository has such a pipeline that can be used to test this?
 - [ ] Does the pipeline's trigger run on draft pull requests and on branches named `factory/...`?
 
-### 1. Wait for the pull request's checks
+### 1 and 2. Wait for the pull request's checks, repair from a failure
 
-- [ ] After the draft pull request opens, wait for its checks to finish, up to a per-repository time limit.
-- [ ] Read the result through GitHub's checks on the pull request, so it works for any CI system that reports on a
-      pull request, with no extra credential.
-- [ ] Report the pipeline's result in the pull request, the run report and the Jira comment. A run is "succeeded" only
-      when the pipeline is green.
-- [ ] Setting per repository in the registry; off by default.
+Built (`ci:` in the registry, off by default). Left:
 
-### 2. Repair from a pipeline failure
-
-- [ ] On a red pipeline (a failed test means no image is built), fetch the failed step's log from the CI system with a
-      view-only token held by the orchestrator. The agent never reaches the CI system; it is given the text.
-- [ ] Feed the failure to the coder, rerun every local gate, and push the fix as a new commit on the same `factory/`
-      branch. No force-push.
-- [ ] Count these against the same repair limit (default 3). When it is used up, leave the draft pull request marked
-      "pipeline failing" and say so on the ticket.
+- [ ] Try it on a real repository with its owners' agreement, and watch queue time and cost.
+- [ ] Logs from CI systems other than GitHub Actions, with a view-only token held by the orchestrator.
+- [ ] Update the pull request's description after a repair or a rework: it still shows the first commit's evidence.
 
 ### 3. Browser evidence against the real build
 
