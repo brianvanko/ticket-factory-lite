@@ -148,6 +148,17 @@ describe('real branching behaviour on disposable repositories', () => {
     expect(remote.branchSha('main')).toBe(remote.sha);
   });
 
+  // In host verification mode the candidate's own tests run in this folder, and the push carries the credential.
+  it('runs no hook planted in the folder it pushes from', async () => {
+    const remote = makeRemote(['main']);
+    const c = await candidate(remote, 'factory/PROJ-1-aaaaa', 'fixed\n');
+    const marker = join(tempDir(), 'pre-push-ran');
+    mkdirSync(join(c.dir, '.git', 'hooks'), { recursive: true });
+    writeFileSync(join(c.dir, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+    await pushNewBranch({ repoDir: c.dir, url: remote.url, branch: 'factory/PROJ-1-aaaaa', base: 'main', sha: c.sha });
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it('never reuses or overwrites an existing feature branch', async () => {
     const remote = makeRemote(['main']);
     const first = await candidate(remote, 'factory/PROJ-1-aaaaa', 'first\n');
