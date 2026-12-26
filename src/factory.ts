@@ -217,6 +217,8 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
   let reported = false;
   let generated: GeneratedCheck[] = [];
   let agentServices: ServiceSet | null = null;
+  /** True once this run has put a commit on the code host. */
+  let published = false;
   let agentEnvExtra: Record<string, string> = {};
   const benches: Bench[] = [];
 
@@ -437,7 +439,6 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
 
     // What the factory has pushed so far in this run: the next commit goes on top of it.
     let pushed: { sha: string; dir: string } | null = resume ? { sha: resume.headSha, dir: baseGit } : null;
-    let published = false;
     const trailer = resume ? `\n\n${REWORK_TRAILER}: ${resume.commentId}` : '';
     let next = 0;
     // 9 to 14: implement, verify, review, repair, and verify everything again. A red pipeline comes back round here.
@@ -872,6 +873,8 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
   async function done(): Promise<RunResult> {
     report.durationMs = Date.now() - started;
     report.finishedAt = new Date().toISOString();
+    // Whatever stopped the run after it pushed, the pull request must not look as if its pipeline had been dealt with.
+    if (published && report.ci?.some((c) => c.result === 'failed') && !['succeeded', 'ci_failed', 'ci_unverified'].includes(report.status)) await tell(`Ticket Factory Lite: **pipeline failing**. The repair stopped (${report.status.replace(/_/g, ' ')}); a person needs to take it from here.`);
     if (reported && deps.reporter) await deps.reporter.finished(isSuccess(report.status), renderTicketComment(report));
     // The generated checks are published only now, when no agent can act on them any more.
     if (runDir) publishGenerated(generated, artifactsDir);

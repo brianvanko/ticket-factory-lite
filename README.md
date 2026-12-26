@@ -514,7 +514,7 @@ Set up once, in the factory repository:
 | Variable (optional) | `FACTORY_AGENT_MODE`, `FACTORY_VERIFY_MODE` | `docker` by default in the workflow |
 
 **The GitHub App.** Create an organization-owned App with repository permissions `Contents: Read and write` and
-`Pull requests: Read and write` (plus the read permissions above if you use `ci`), nothing else, no webhook. Install it on the repositories in the registry only. For each
+`Pull requests: Read and write` (plus `Checks`, `Commit statuses` and `Actions`: read, if you use `ci`; `Issues`: read and write, for issue intake), nothing else, no webhook. Install it on the repositories in the registry only. For each
 run the factory signs a short-lived app token, asks for an installation token limited to the **one** target repository
 with those two permissions, uses it for the fetch, the push and the PR, and revokes it at the end. Add a ruleset on each
 target repository that lets the App create only `factory/**` branches, and keep branch protection and required checks
@@ -650,7 +650,7 @@ with a spend limit; never put production credentials in a profile's `env` or in 
 - The onboarding command understands Node.js projects best; for others it says so and leaves the commands to you.
 - In Actions, the two images are built on each fresh runner (a few minutes). Publish them to your registry and set
   `agent.image` and `verification.image` to avoid that.
-- Duplicate detection looks at open pull requests whose branch starts with `factory/<KEY>-`. A run that failed left no
+- Duplicate detection (Jira tickets and GitHub issues) looks at open pull requests whose branch starts with `factory/<KEY>-`. A run that failed left no
   pull request, so the same ticket can be run again.
 
 ## Layout
@@ -665,6 +665,9 @@ src/claude.ts                 Claude Code wrapper (host)
 src/sandbox.ts                Claude Code in a container, with the per-run proxies
 src/github.ts                 GitHub App token, draft PR
 src/sources/                  manual.ts, jira.ts
+src/triggers.ts               labelled issues and rework comments: what was asked, and whether they may
+src/ci.ts                     waiting for the pull request's checks
+src/limits.ts                 concurrency cap and monthly limit
 src/verification/             runner, bench, services, journeys, browser, api, acceptance, author, reviewer
 src/plan.ts                   the planning step
 src/diagram.ts                the diagram in the pull request

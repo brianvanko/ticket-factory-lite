@@ -287,12 +287,15 @@ const HEADLINE: Record<RunStatus, string> = {
   infra_error: 'Failed: an infrastructure error stopped the run',
 };
 
+/** A rework, or a red pipeline, can end with a pull request already open: the headline must not deny it. */
+const headline = (r: RunReport): string => (r.pullRequest ? HEADLINE[r.status].replace('so no pull request was opened', 'so nothing more was pushed') : HEADLINE[r.status]);
+
 /** The full report of a run, success or failure. */
 export function renderReport(r: RunReport): string {
   const out = [
     `# Run ${r.runId}: ${r.task.id}`,
     '',
-    `**${HEADLINE[r.status]}.**`,
+    `**${headline(r)}.**`,
     '',
     r.reason,
     '',
@@ -348,7 +351,7 @@ export function renderReport(r: RunReport): string {
 /** A short comment for the ticket. No agent output in it: counts, links and the factory's own words. */
 export function renderTicketComment(r: RunReport): string {
   const round = lastRound(r);
-  const lines = [`Ticket Factory Lite, run ${r.runId}: ${HEADLINE[r.status]}.`];
+  const lines = [`Ticket Factory Lite, run ${r.runId}: ${headline(r)}.`];
   if (r.pullRequest) lines.push(`Draft pull request: ${r.pullRequest.url} (into ${r.pullRequest.base})`);
   // One line of the reason: an infrastructure error can be a long command line with local paths in it.
   if (r.reason) lines.push(r.status === 'infra_error' ? `${r.reason.split('\n')[0]!.replace(/\/(?:private\/)?(?:var|tmp)\/\S+/g, '<temporary folder>').slice(0, 300)} (details are in the run's artifacts)` : r.reason);

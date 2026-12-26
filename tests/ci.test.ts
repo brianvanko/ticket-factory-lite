@@ -111,6 +111,13 @@ describe('repairing from the pipeline', () => {
     expect(host.comments[0]).toContain('pipeline failing');
   });
 
+  it('says so on the pull request when a repair stops for another reason', async () => {
+    const host = new CiHost(() => 'failed');
+    const r = await go(host, (n) => (n === 0 ? 'fixed\n' : 'fixed\nconst t = "ghp_' + 'Zk3q9XvL2mNp8RtY5wBc7DfH1jKs4GaE6uQo";\n'));
+    expect(r.report.status).toBe('policy_violation');
+    expect(host.comments[0]).toContain('pipeline failing');
+  });
+
   it('pushes nothing when the coder changes nothing', async () => {
     const host = new CiHost(() => 'failed');
     const r = await go(host, () => 'fixed\n');
