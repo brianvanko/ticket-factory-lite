@@ -390,6 +390,18 @@ a timeout ends as `ci_unverified`, not success.
 - A log is untrusted text, written partly by the change itself. It is bounded, redacted and labelled for the coder,
   which holds no credential.
 
+## GitHub Issues intake
+
+Label an issue `factory` and the factory turns its title and body into a draft PR that says `Closes #<n>`. Comments are
+not read. The label must have been added by a user with **write access**, and an issue whose title or body changed after
+that is refused until it is labelled again.
+
+Off until: the registry has `issues: { enabled: true, label: factory }` on the repository, the factory repository has the
+variable `FACTORY_ENABLE_ISSUES=1`, and the target repository has the forwarder
+([`examples/triggers/forward-to-factory.yml`](examples/triggers/forward-to-factory.yml), same token rules as below). The
+GitHub App also needs `Issues: read and write`, requested only for these runs. By hand:
+`factory run --repo <key> --issue <n>`.
+
 ## Rework from a pull request comment
 
 A user with **write access** comments on an open factory pull request:

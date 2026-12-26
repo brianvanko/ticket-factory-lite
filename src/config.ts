@@ -119,6 +119,8 @@ const RepoSchema = z.object({
   }).strict().prefault({}),
   /** Rework an open factory pull request when a user with write access comments `/factory rework`. Off by default. */
   rework: z.object({ enabled: z.boolean().default(false), maxPerPr: z.number().int().min(1).max(20).default(3) }).strict().prefault({}),
+  /** Take GitHub issues of this repository that carry the label, put there by a user with write access. Off by default. */
+  issues: z.object({ enabled: z.boolean().default(false), label: z.string().min(1).default('factory') }).strict().prefault({}),
   /** Changes to the shared profile for this repository only. */
   overrides: z.record(z.string(), z.unknown()).default({}),
 }).strict();

@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { HostClaude, type AgentRunner } from './claude.js';
 import { ConfigError, loadConfig, loadProfile, remoteUrl, resolveRepository, type Task } from './config.js';
 import { runFactory } from './factory.js';
-import { githubReporter, reworkRequest, type Resume } from './triggers.js';
+import { githubReporter, issueTask, reworkRequest, type Resume } from './triggers.js';
 import { gitAuth, gitEnv, newRunId, type GitAuth } from './git.js';
 import { GitHub, githubCredential, type GithubCredential } from './github.js';
 import { agentProposal, inspectRepository, proveProposal, renderProof, renderCoverage, coverageMap, renderProposal, writeProposal, type Proof, type SurfaceItem } from './onboard.js';
@@ -23,6 +23,7 @@ const HELP = `ticket-factory-lite: one task, one ephemeral run, one verified dra
   factory run --repo <key|owner/name> --task "<text>"      a task typed by hand
   factory run --repo <key|owner/name> --spec ./task.md     a Markdown specification
   factory run --jira PROJ-123 [--repo <key|owner/name>]    a Jira ticket, read from Jira
+  factory run --repo <key> --issue <n>                     a labelled GitHub issue of that repository
   factory rework --repo <key> --pr <n> --comment <id>      act on a "/factory rework" comment (same run options)
 
   Options for run:
@@ -86,7 +87,7 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
   const { values: v } = parseArgs({
     args: argv,
     options: {
-      pr: { type: 'string' }, comment: { type: 'string' }, repo: { type: 'string' }, task: { type: 'string' }, spec: { type: 'string' }, jira: { type: 'string' }, 'jira-mock': { type: 'string' },
+      pr: { type: 'string' }, comment: { type: 'string' }, issue: { type: 'string' }, repo: { type: 'string' }, task: { type: 'string' }, spec: { type: 'string' }, jira: { type: 'string' }, 'jira-mock': { type: 'string' },
       base: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'local-only': { type: 'boolean' }, repairs: { type: 'string' }, timeout: { type: 'string' },
       budget: { type: 'string' }, model: { type: 'string' }, 'agent-mode': { type: 'string' }, 'verify-mode': { type: 'string' },
       'jira-report': { type: 'boolean' }, 'no-jira-report': { type: 'boolean' }, 'github-auth': { type: 'string' },
@@ -108,11 +109,11 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
   const testChanges = v['test-changes'];
   if (testChanges !== undefined && !['allow', 'add-only', 'none'].includes(testChanges)) fail('--test-changes is allow, add-only or none');
   if (v['github-auth'] !== undefined && v['github-auth'] !== 'gh') fail('--github-auth only accepts "gh"');
-  const sources = [v.task, v.spec, v.jira].filter((x) => x !== undefined).length;
+  const sources = [v.task, v.spec, v.jira, v.issue].filter((x) => x !== undefined).length;
   const id = (value: string | undefined, name: string): number => (/^[1-9]\d{0,11}$/.test(value ?? '') ? Number(value) : fail(`--${name} needs a number`));
   if (rework) {
     if (sources !== 0 || !v.repo || v.base !== undefined) fail('rework takes --repo, --pr and --comment, and no task or base');
-  } else if (sources !== 1) fail('give exactly one of --task, --spec or --jira');
+  } else if (sources !== 1) fail('give exactly one of --task, --spec or --jira, or --issue');
   const dryRun = v['dry-run'] === true;
   const localOnly = v['local-only'] === true;
 
@@ -132,6 +133,8 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
     }
     const wanted = v['no-jira-report'] ? false : v['jira-report'] === true || registry.jira.report.enabled;
     jiraWrites = wanted && !mock && !dryRun && !localOnly;
+  } else if (v.issue !== undefined) {
+    if (!v.repo) fail('--issue needs --repo');
   } else if (!rework) task = manualTask({ text: v.task, specFile: v.spec });
 
   // The repository is resolved here once, only to mint a credential scoped to it. The engine resolves and checks it again.
@@ -142,7 +145,11 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
   let dockerAgent: DockerClaude | null = null;
   try {
     // Read access to checks and job logs is asked for only for a repository that has the CI wait switched on.
-    const extraPermissions: Record<string, 'read' | 'write'> = repo.ci.enabled ? { checks: 'read', statuses: 'read', actions: 'read' } : {};
+    const extraPermissions: Record<string, 'read' | 'write'> = {
+      ...(repo.ci.enabled ? { checks: 'read', statuses: 'read', actions: 'read' } : {}),
+      // To read the issue and to say what became of it.
+      ...(v.issue !== undefined ? { issues: 'write' } : {}),
+    };
     const mint = (): Promise<GithubCredential | null> => githubCredential(registry, repo, { useGhCli: v['github-auth'] === 'gh', extraPermissions });
     credential = await mint();
     let mintedAt = Date.now();
@@ -179,6 +186,11 @@ async function cmdRun(argv: string[], rework = false): Promise<number> {
         return 0;
       }
       ({ task, resume, baseBranch } = got);
+      if (!dryRun && !localOnly) reporter = githubReporter(reads(), repo.repository, number, log);
+    }
+    if (v.issue !== undefined) {
+      const number = id(v.issue, 'issue');
+      task = await issueTask(reads(), repo, number);
       if (!dryRun && !localOnly) reporter = githubReporter(reads(), repo.repository, number, log);
     }
     if (!task) return fail('no task');
