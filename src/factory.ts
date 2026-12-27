@@ -751,7 +751,8 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     }
 
     const last = report.rounds[report.rounds.length - 1];
-    if (!last?.passed) {
+    // After a push, a passed round that is already on the branch is not a repair: the loop ended without a new one.
+    if (!last?.passed || (published && pushed!.sha === last.candidateSha)) {
       if (published) {
         const why = deadline.signal.aborted ? 'the run reached its time limit' : overBudget() ? 'the budget is used up' : 'no repair passed the factory\'s own gates';
         return await pipelineRed(`The pipeline failed on ${pushed!.sha.slice(0, 12)} and ${why}.`);

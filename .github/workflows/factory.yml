@@ -91,7 +91,8 @@ jobs:
         id: inputs
         run: |
           set -euo pipefail
-          ok() { printf '%s' "$1" | grep -Eq "$2"; }
+          # The whole value must match. grep would accept a value of which any one line matches.
+          ok() { [[ "$1" =~ $2 ]]; }
           if [ -n "$IN_JIRA" ]; then ok "$IN_JIRA" '^[A-Z][A-Z0-9_]{0,30}-[0-9]{1,9}$' || { echo "That is not a Jira issue key."; exit 2; }; fi
           if [ -n "$IN_REPO" ]; then ok "$IN_REPO" '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$' || { echo "That is not a repository name."; exit 2; }; fi
           if [ -n "$IN_BASE" ]; then ok "$IN_BASE" '^[A-Za-z0-9._/-]{1,200}$' || { echo "That is not a branch name."; exit 2; }; fi

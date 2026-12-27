@@ -36,7 +36,11 @@ interface WorkflowRun {
   run_attempt: number;
   conclusion: string | null;
   run_started_at: string;
+  event: string;
 }
+
+// The factory's two ways in. A fork's pull request can add a trigger to its own copy of the workflow; its runs never count.
+const FACTORY_EVENTS = new Set(['workflow_dispatch', 'repository_dispatch']);
 
 const MAX_PAGES = 10;
 
@@ -53,7 +57,7 @@ export async function admit(limits: Registry['limits'], ctx: ActionsContext, o: 
       const got = await api.request<{ total_count: number; workflow_runs: WorkflowRun[] }>('GET', `/workflows/${ctx.workflow}/runs?${query}&per_page=100&page=${page}`);
       // A filtered list stops at 1000 results. A partial count would admit what should be refused.
       if (got.total_count > MAX_PAGES * 100) throw new Error('too many workflow runs to count in full');
-      out.push(...got.workflow_runs);
+      out.push(...got.workflow_runs.filter((r) => FACTORY_EVENTS.has(r.event)));
       if (got.workflow_runs.length < 100) return out;
     }
     return out;
@@ -81,10 +85,13 @@ export async function admit(limits: Registry['limits'], ctx: ActionsContext, o: 
   const records = new Map<string, number>();
   for (let page = 1; ; page++) {
     if (page > 100) throw new Error('too many artifacts to read the month\'s spend in full');
-    const got = await api.request<{ artifacts: { name: string; created_at: string }[] }>('GET', `/artifacts?per_page=100&page=${page}`);
+    const got = await api.request<{ artifacts: { name: string; created_at: string; workflow_run?: { id: number; repository_id: number; head_repository_id: number } }[] }>('GET', `/artifacts?per_page=100&page=${page}`);
     for (const a of got.artifacts) {
       const m = SPEND_RECORD.exec(a.name);
-      if (m && a.created_at.slice(0, 10) >= since) records.set(`${m[1]}-${m[2]}`, Number(m[3]) / 100);
+      // A fork's pull request can upload an artifact of any name here. Only a run of this repository may record, and only
+      // for itself.
+      const from = a.workflow_run;
+      if (m && from && from.id === Number(m[1]) && from.head_repository_id === from.repository_id && a.created_at.slice(0, 10) >= since) records.set(`${m[1]}-${m[2]}`, Number(m[3]) / 100);
     }
     if (got.artifacts.length < 100) break;
   }

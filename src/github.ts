@@ -71,7 +71,7 @@ interface GhPull {
   number: number;
   html_url: string;
   draft: boolean;
-  head: { ref: string; sha: string };
+  head: { ref: string; sha: string; repo?: { full_name: string } | null };
   base: { ref: string };
 }
 
@@ -219,7 +219,8 @@ export class GitHub implements CodeHost {
   async openPrsWithPrefix(slug: string, prefix: string): Promise<PullRequest[]> {
     // The whole list, never the first page: a duplicate on page two is still a duplicate.
     const all = await this.api.paginate<GhPull>(`/repos/${slug}/pulls?state=open`);
-    return all.filter((p) => p.head.ref.startsWith(prefix)).map(toPr);
+    // Anyone can name a branch in a fork `factory/<ticket>-x`; that must not stop the ticket's run.
+    return all.filter((p) => p.head.repo?.full_name.toLowerCase() === slug.toLowerCase() && p.head.ref.startsWith(prefix)).map(toPr);
   }
 
   private async findPr(slug: string, branch: string): Promise<PullRequest | null> {

@@ -185,6 +185,9 @@ describe('the GitHub Actions workflow', () => {
     expect(run({ IN_TASK: 'Fix it; $(curl evil) `id`', IN_REPO: 'acme/app', IN_BASE: 'release/1.2' })).toBe(0);
     expect(run({ IN_JIRA: 'PROJ-123; curl evil' })).toBe(2);
     expect(run({ IN_JIRA: '$(id)' })).toBe(2);
+    expect(run({ IN_JIRA: 'PROJ-1\nname=x' })).toBe(2);
+    expect(run({ IN_PR: '1\nname=x', IN_COMMENT: '2', IN_REPO: 'acme/app' })).toBe(2);
+    expect(run({ IN_PR: '1', IN_COMMENT: '2', IN_REPO: 'acme/app' })).toBe(0);
     expect(run({ IN_JIRA: 'PROJ-1', IN_REPO: 'acme/app --config /etc/passwd' })).toBe(2);
     expect(run({ IN_JIRA: 'PROJ-1', IN_BASE: 'main; rm -rf /' })).toBe(2);
     expect(run({ IN_TASK: 'no repository' })).toBe(2);

@@ -203,7 +203,8 @@ the run.
 - The repository cannot silence them: `.gitleaks.toml`, `.gitleaksignore`, `osv-scanner.toml` and `gitleaks:allow`
   comments are ignored. A false positive therefore needs a person to make that change.
 - Gitleaks has no network. OSV-Scanner sends package names and versions from the repository to `api.osv.dev`. It reads
-  lock files and manifests as written; transitive dependencies of a manifest without a lock file are not resolved.
+  lock files and manifests as written; transitive dependencies of a manifest without a lock file are not resolved. A
+  file it cannot parse counts as a finding when the change made it so.
 - A new advisory against a package the base already has is not "new". This gate is not an audit of the repository.
 
 ### Services: databases, caches and the like
@@ -407,6 +408,8 @@ cannot be read, nothing starts.
 
 **These are guard rails, not guarantees.**
 
+- Runs and records from a fork's pull request are ignored. A public factory repository still lets a fork upload
+  artifacts; enough of them to overflow the history stops new runs.
 - Only runs of this workflow are counted. Runs from a laptop or another CI system are not limited and not counted, and
   neither is `onboard --agent`.
 - The money is Claude Code's own estimate, not your bill, and a run can overshoot its budget by one response.
@@ -421,7 +424,7 @@ The only hard limit is at the provider: an Anthropic workspace spend limit, or A
 ## GitHub Issues intake
 
 Label an issue `factory` and the factory turns its title and body into a draft PR that says `Closes #<n>`. Comments are
-not read. The label must have been added by a user with **write access**, and an issue whose title or body changed after
+not read, and HTML comments in the body are dropped. The label must have been added by a user with **write access**, and an issue whose title or body changed after
 that is refused until it is labelled again.
 
 Off until: the registry has `issues: { enabled: true, label: factory }` on the repository, the factory repository has the
