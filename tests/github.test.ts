@@ -7,7 +7,7 @@ const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 20
 const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 const registry = { github: { apiUrl: 'https://api.github.com', gitUrl: 'https://github.com' } } as never;
 const repo = { key: 'app', repository: 'acme/app' } as never;
-const pull = (n: number, ref: string, base = 'main'): object => ({ number: n, html_url: `https://github.com/acme/app/pull/${n}`, draft: true, head: { ref, sha: 's' }, base: { ref: base } });
+const pull = (n: number, ref: string, base = 'main'): object => ({ number: n, html_url: `https://github.com/acme/app/pull/${n}`, draft: true, head: { ref, sha: 's', repo: { full_name: 'acme/app' } }, base: { ref: base } });
 
 describe('GitHub App authentication', () => {
   it('signs a short-lived app JWT with the private key', () => {
@@ -84,5 +84,11 @@ describe('pull requests', () => {
     });
     const found = await new GitHub({ apiUrl: 'https://api.github.com', token: 't', fetch: f.fetch, retryDelayMs: 1 }).openPrsWithPrefix('acme/app', 'factory/APP-1-');
     expect(found.map((p) => p.number)).toEqual([101]);
+  });
+
+  it('does not let a fork\'s branch pass for a factory branch', async () => {
+    const forked = { ...pull(1, 'factory/APP-1-zzzzz'), head: { ref: 'factory/APP-1-zzzzz', sha: 's', repo: { full_name: 'mallory/app' } } };
+    const f = fakeFetch({ 'GET /repos/acme/app/pulls': { body: [forked] } });
+    expect(await new GitHub({ apiUrl: 'https://api.github.com', token: 't', fetch: f.fetch }).openPrsWithPrefix('acme/app', 'factory/APP-1-')).toEqual([]);
   });
 });

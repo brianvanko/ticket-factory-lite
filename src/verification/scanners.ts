@@ -68,6 +68,14 @@ export function parseOsv(json: string): Finding[] {
   })));
 }
 
+/**
+ * OSV-Scanner skips a lock file it cannot parse and reports on the rest, so it says so only on stderr. Such a file counts
+ * as a finding: one the base already could not read passes, one the change made unreadable does not.
+ */
+export function unreadableFiles(stderr: string): Finding[] {
+  return [...stderr.matchAll(/Error running \S+ extractor: \/?(?:scan\/src\/)?([^:\n]+):/g)].map((m) => ({ key: `unreadable:${m[1]}`, instance: m[1]!, file: m[1]!, text: `${clean(m[1])} could not be read, so its dependencies were not checked` }));
+}
+
 /** The findings the candidate has beyond the base: more distinct occurrences under a key than before. */
 export function newFindings(base: Finding[], head: Finding[]): Finding[] {
   const group = (list: Finding[]): Map<string, Map<string, Finding>> => {
@@ -114,7 +122,7 @@ export async function scanTree(name: ScannerName, tree: string, runner: ScanRunn
     const fine = !r.timedOut && !r.aborted && !r.truncated && (r.code === 0 || (name === 'osv' && r.code === 1));
     if (!fine) throw new Error(`${name} did not complete (exit ${r.code}${r.timedOut ? ', timed out' : ''})${name === 'osv' ? `: ${clean(r.stderr.trim().slice(-200))}` : ''}`);
     try {
-      return name === 'gitleaks' ? parseGitleaks(r.stdout) : parseOsv(r.stdout);
+      return name === 'gitleaks' ? parseGitleaks(r.stdout) : [...parseOsv(r.stdout), ...unreadableFiles(r.stderr)];
     } catch {
       throw new Error(`${name} returned a report that could not be read`);
     }

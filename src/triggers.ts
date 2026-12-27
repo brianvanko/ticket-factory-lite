@@ -55,7 +55,9 @@ interface Pull {
   base: { ref: string; repo: { full_name: string } };
 }
 
-const originalTask = (body: string): string => /<summary>Original task<\/summary>\n\n([\s\S]*?)\n\n<\/details>/.exec(body)?.[1]?.trim() ?? '';
+// The last match, not the first: the agent's own summary comes earlier in the body and could imitate either one.
+const lastGroup = (body: string, re: RegExp): string | undefined => [...body.matchAll(re)].at(-1)?.[1];
+const originalTask = (body: string): string => lastGroup(body, /<summary>Original task<\/summary>\n\n([\s\S]*?)\n\n<\/details>/g)?.trim() ?? '';
 
 /** Checks everything before anything is cloned or any agent is paid for. Throws ConfigError with the reason. */
 export async function reworkRequest(gh: GitHubReads, repo: RepoEntry, number: number, commentId: number): Promise<ReworkRequest | { duplicate: string }> {
@@ -74,7 +76,8 @@ export async function reworkRequest(gh: GitHubReads, repo: RepoEntry, number: nu
   if (!pr || pr.state !== 'open') throw new ConfigError(`pull request ${number} of ${slug} is not open`);
   if (pr.head.repo?.full_name.toLowerCase() !== slug.toLowerCase()) throw new ConfigError('the pull request comes from a fork');
   const ref = pr.head.ref;
-  const id = /<!-- ticket-factory-lite task=([A-Za-z0-9][A-Za-z0-9_-]{0,60}) /.exec(pr.body ?? '')?.[1];
+  const prBody = (pr.body ?? '').replace(/\r\n/g, '\n');
+  const id = lastGroup(prBody, /<!-- ticket-factory-lite task=([A-Za-z0-9][A-Za-z0-9_-]{0,60}) /g);
   if (!ref.startsWith(FEATURE_PREFIX) || ref.startsWith(`${FEATURE_PREFIX}evidence/`) || !id) throw new ConfigError('this is not a pull request the factory made');
   // Anyone can open a pull request between two existing branches of a public repository, and would then own its text.
   if (pr.user.type !== 'Bot' && !(await hasWriteAccess(gh, slug, pr.user))) throw new ConfigError('the pull request was opened by someone without write access');
@@ -86,7 +89,7 @@ export async function reworkRequest(gh: GitHubReads, repo: RepoEntry, number: nu
   if (done.has(commentId)) return { duplicate: `comment ${commentId} has already been acted on` };
   if (done.size >= repo.rework.maxPerPr) throw new ConfigError(`this pull request has been reworked ${done.size} times, the limit for ${repo.key}`);
 
-  const original = originalTask(pr.body ?? '') || pr.title;
+  const original = originalTask(prBody) || pr.title;
   const description = [original, '', '## Rework requested on the pull request', 'The working tree already holds the change of the open pull request. Change it as follows, and keep what the request does not touch.', '', request].join('\n');
   return {
     task: { id, source: 'github-pr', title: pr.title.replace(`${id}: `, '').slice(0, 200), description, acceptanceCriteria: extractCriteria(original), comments: [], fields: {}, url: pr.html_url },
@@ -123,8 +126,9 @@ export async function issueTask(gh: GitHubReads & { issueEditedAt(slug: string, 
   const at = Date.parse(labelled.created_at);
   const edited = await gh.issueEditedAt(slug, number);
   const renamed = events.some((e) => e.event === 'renamed' && Date.parse(e.created_at) > at);
-  if (renamed || (edited !== null && Date.parse(edited) > at)) throw new ConfigError(`${slug}#${number} was edited after it was labelled. Read it again, then remove the label and add it back.`);
-  const body = (issue.body ?? '').replace(/\r\n/g, '\n').slice(0, MAX_TASK).trim();
+  if (renamed || (edited !== null && Date.parse(edited) >= at)) throw new ConfigError(`${slug}#${number} was edited after it was labelled. Read it again, then remove the label and add it back.`);
+  // HTML comments do not show on the issue page, so whoever added the label did not read them.
+  const body = (issue.body ?? '').replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?(-->|$)/g, '').slice(0, MAX_TASK).trim();
   const title = issue.title.trim().slice(0, 120);
   return { id: `GH-${number}`, source: 'github-issue', title, description: body || title, acceptanceCriteria: extractCriteria(body), comments: [], fields: {}, url: issue.html_url };
 }

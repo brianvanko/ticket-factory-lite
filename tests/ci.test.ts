@@ -75,10 +75,10 @@ class CiHost extends FakeHost {
   }
 }
 
-async function go(host: CiHost, write: (round: number) => string, repoExtra = '    ci: { enabled: true }\n') {
+async function go(host: CiHost, write: (round: number) => string, repoExtra = '    ci: { enabled: true }\n', budgetUsd?: number) {
   const remote = makeRemote(['main']);
   const agent = new FakeAgent((cwd, round) => writeFileSync(join(cwd, 'app.txt'), write(round)));
-  const out = await runFactory({ task: TASK, repo: 'app', artifactsDir: join(tempDir(), 'a') }, { config: makeFactory(remote.url, { repoExtra }), agent, codeHost: host, clock: clock() });
+  const out = await runFactory({ task: TASK, repo: 'app', artifactsDir: join(tempDir(), 'a'), budgetUsd }, { config: makeFactory(remote.url, { repoExtra }), agent, codeHost: host, clock: clock() });
   return { ...out, agent, remote };
 }
 
@@ -116,6 +116,16 @@ describe('repairing from the pipeline', () => {
     const r = await go(host, (n) => (n === 0 ? 'fixed\n' : 'fixed\nconst t = "ghp_' + 'Zk3q9XvL2mNp8RtY5wBc7DfH1jKs4GaE6uQo";\n'));
     expect(r.report.status).toBe('policy_violation');
     expect(host.comments[0]).toContain('pipeline failing');
+  });
+
+  it('ends at once, as failing, when the budget is used up after a red pipeline', async () => {
+    let reads = 0;
+    const host = new CiHost(() => (++reads > 20 ? 'passed' : 'failed'));
+    // The coder and the reviewer cost 0.50 each, so the budget is spent exactly when the pipeline answers.
+    const r = await go(host, () => 'fixed\n', undefined, 1);
+    expect(r.report.status).toBe('ci_failed');
+    expect(r.report.ci).toHaveLength(1);
+    expect(r.agent.coderRuns).toHaveLength(1);
   });
 
   it('pushes nothing when the coder changes nothing', async () => {

@@ -107,7 +107,7 @@ export async function ciFeedback(outcome: CiOutcome, log: (c: CiCheck) => Promis
   ];
   for (const c of outcome.checks.filter((x) => x.state === 'failed').slice(0, MAX_LOGGED_CHECKS)) {
     const text = await log(c).catch(() => '');
-    out.push(`### ${tidyLog(c.name, 120)}`, '```', tidyLog([c.summary ?? '', text].filter(Boolean).join('\n')) || '(no log could be read)', '```');
+    out.push(`### ${tidyLog(c.name.replace(/\s+/g, ' '), 120)}`, '```', tidyLog([c.summary ?? '', text].filter(Boolean).join('\n')) || '(no log could be read)', '```');
   }
   return out.join('\n');
 }

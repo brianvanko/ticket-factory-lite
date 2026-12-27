@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Task } from '../src/config.js';
@@ -72,6 +72,13 @@ describe('secret and dependency scanning of the change', () => {
     expect(r.host.opened).toHaveLength(0);
   });
 
+  it('does not let a lock file the advisory scanner could not parse pass unnoticed', async () => {
+    const stderr = 'Error running javascript/packagelockjson extractor: scan/src/web/package-lock.json: could not extract: bad';
+    const got = await scanTree('osv', tempDir(), async () => ({ code: 0, stdout: '{"results":[]}', stderr, durationMs: 1, timedOut: false }));
+    expect(got.map((f) => f.key)).toEqual(['unreadable:web/package-lock.json']);
+    expect(newFindings(got, got)).toEqual([]);
+  });
+
   it('scans a copy without the repository\'s suppression files; only the advisory lookup has a network', async () => {
     const tree = tempDir();
     for (const f of ['app.txt', '.gitleaksignore', '.gitleaks.toml', 'osv-scanner.toml']) writeFileSync(join(tree, f), '');
@@ -95,5 +102,9 @@ describe.skipIf(process.env.TFL_DOCKER_TESTS !== '1')('the real scanner images',
     writeFileSync(join(tree, 'package-lock.json'), JSON.stringify({ name: 'x', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'x', version: '1.0.0', dependencies: { lodash: '4.17.15' } }, 'node_modules/lodash': { version: '4.17.15' } } }));
     expect((await scanTree('gitleaks', tree, dockerScan)).map((f) => f.file)).toEqual(['a.js']);
     expect((await scanTree('osv', tree, dockerScan)).some((f) => f.key.startsWith('npm:lodash:'))).toBe(true);
+    // Next to a readable one, a broken lock file is skipped by the tool itself.
+    mkdirSync(join(tree, 'web'));
+    writeFileSync(join(tree, 'web', 'package-lock.json'), '{ broken');
+    expect((await scanTree('osv', tree, dockerScan)).map((f) => f.key)).toContain('unreadable:web/package-lock.json');
   }, 600_000);
 });
