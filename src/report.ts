@@ -9,6 +9,8 @@ import { apiSummary } from './verification/api.js';
 import type { BlackboxResult } from './verification/browser.js';
 import type { Finding, Review } from './verification/reviewer.js';
 import type { Check } from './verification/runner.js';
+import type { KnownSecrets } from './util/known-secrets.js';
+import type { MutationResult } from './verification/mutation.js';
 import { redactEmails } from './util/pii.js';
 import { scrub } from './util/scrub.js';
 
@@ -80,6 +82,8 @@ export interface RunReport {
   generatedAcceptance?: { checks: { path: string; titles: string[]; kept: boolean; reason: string }[]; note?: string };
   /** Set when the change touches user interface files: the pictures shown in the pull request, or why there are none. */
   ui?: { changed: boolean; screenshots: { caption: string; src: string }[]; note?: string };
+  /** Mutation testing of the changed files, when the profile asks for it. Report only. */
+  mutation?: MutationResult;
   startedAt: string;
   finishedAt: string;
   /** Where the run's artifacts can be opened: a link to the Actions run, or a local folder. */
@@ -121,6 +125,18 @@ function sealedLine(s: SealedResult | undefined, isolated?: boolean): string {
   if (!s || s.status === 'none') return 'No hidden acceptance cases exist for this task.';
   const base = s.status === 'passed' ? `**passed**: ${s.passed} of ${s.total} cases` : s.status === 'failed' ? `**failed**: ${s.failedCases.length} of ${s.total} cases (case ${s.failedCases.join(', ')})` : `**did not run**: ${s.reason ?? 'unknown reason'}`;
   return `Hidden acceptance cases ${base}. The cases are kept outside the agent's workspace; only counts are reported.${isolated === false ? ' The hidden test files ran with the network attached (host verification).' : ''}`;
+}
+
+function mutationLines(m: MutationResult): string[] {
+  const c = m.counts;
+  return [
+    `Report only: no gate reads this. ${mark(m.status)}: ${m.detail}. Commit \`${short(m.sha)}\`.`,
+    ...(c ? [`- Killed ${c.killed}, timed out ${c.timeout}, survived ${c.survived}, not covered ${c.noCoverage}, errors ${c.errors}`] : []),
+    ...(m.files.length ? [`- Files: ${m.files.map((f) => `\`${f}\``).join(', ')}`] : []),
+    ...(m.skipped.length ? [`- Not mutated (file limit or unusable name): ${m.skipped.map((f) => `\`${f}\``).join(', ')}`] : []),
+    ...(m.survivors?.length ? ['- Survivors:', ...m.survivors.map((s) => `  - \`${s.file}\` line ${s.line}: ${s.mutator}`)] : []),
+    ...(m.status === 'completed' ? ['', '_Produced inside the sandbox where the change\'s own tests run._'] : []),
+  ];
 }
 
 const lastRound = (r: RunReport): RoundRecord | undefined => r.rounds[r.rounds.length - 1];
@@ -244,6 +260,7 @@ export function renderPrBody(r: RunReport): string {
     '',
     ...fold('Commands the factory ran on the verified commit', checksTable([...round.setup, ...round.checks])),
     ...fold('Browser and API verification', blackboxLines(round.blackbox)),
+    ...(r.mutation ? fold('Mutation testing (report only)', mutationLines(r.mutation)) : []),
     ...(r.generatedAcceptance
       ? fold('Acceptance checks written before the code', [
           '_A separate agent wrote these from the ticket and the base commit alone. The coder never saw them. The factory kept only files that fail on the base commit, and ran the kept ones on the verified commit. The files are in the run\'s artifacts under `acceptance-generated/`._',
@@ -344,6 +361,7 @@ export function renderReport(r: RunReport): string {
       if (rv?.findings.length) out.push(...findingsList(rv.findings), '');
     }
   }
+  if (r.mutation) out.push('## Mutation testing (report only)', '', ...mutationLines(r.mutation), '');
   out.push(`Artifacts: ${r.artifacts}`, '');
   return out.join('\n');
 }
@@ -384,11 +402,13 @@ export function sanitizeTree(dir: string): void {
   }
 }
 
-export function writeReport(dir: string, r: RunReport, extra: { patch?: string; prBody?: string } = {}): void {
+export function writeReport(dir: string, r: RunReport, extra: { patch?: string; prBody?: string; secrets?: KnownSecrets } = {}): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'report.json'), `${JSON.stringify(r, null, 2)}\n`);
   writeFileSync(join(dir, 'report.md'), renderReport(r));
   if (extra.patch !== undefined) writeFileSync(join(dir, 'change.diff'), extra.patch);
   if (extra.prBody !== undefined) writeFileSync(join(dir, 'pr-body.md'), extra.prBody);
+  // Exact values first: a pattern that matched only part of one would leave the rest unrecognisable.
+  extra.secrets?.tree(dir);
   sanitizeTree(dir);
 }

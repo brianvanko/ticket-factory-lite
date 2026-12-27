@@ -42,9 +42,11 @@ export interface Finding {
 const clean = (s: unknown): string => String(s ?? '').replace(/[^\x20-\x7e]/g, '?').slice(0, 200);
 const rel = (p: unknown): string => String(p ?? '').replace(/^\/scan\/src\/?/, '');
 
-export function parseGitleaks(json: string): Finding[] {
+/** `onSecret` is given each value found, for redaction. It is the only way a value leaves this function. */
+export function parseGitleaks(json: string, onSecret?: (value: string) => void): Finding[] {
   const list = JSON.parse(json) as { RuleID: string; File: string; StartLine: number; Secret: string }[];
   if (!Array.isArray(list)) throw new Error('unexpected gitleaks report');
+  for (const f of list) onSecret?.(String(f.Secret));
   return list.map((f) => ({
     key: `${f.RuleID}:${createHash('sha256').update(String(f.Secret)).digest('hex')}`,
     instance: `${rel(f.File)}:${f.StartLine}`,
@@ -104,7 +106,7 @@ function stripSuppressions(dir: string): void {
   }
 }
 
-export async function scanTree(name: ScannerName, tree: string, runner: ScanRunner, signal?: AbortSignal): Promise<Finding[]> {
+export async function scanTree(name: ScannerName, tree: string, runner: ScanRunner, signal?: AbortSignal, onSecret?: (value: string) => void): Promise<Finding[]> {
   const dir = mkdtempSync(join(tmpdir(), 'tfl-scan-'));
   try {
     cpSync(tree, join(dir, 'src'), { recursive: true, verbatimSymlinks: true });
@@ -122,7 +124,7 @@ export async function scanTree(name: ScannerName, tree: string, runner: ScanRunn
     const fine = !r.timedOut && !r.aborted && !r.truncated && (r.code === 0 || (name === 'osv' && r.code === 1));
     if (!fine) throw new Error(`${name} did not complete (exit ${r.code}${r.timedOut ? ', timed out' : ''})${name === 'osv' ? `: ${clean(r.stderr.trim().slice(-200))}` : ''}`);
     try {
-      return name === 'gitleaks' ? parseGitleaks(r.stdout) : [...parseOsv(r.stdout), ...unreadableFiles(r.stderr)];
+      return name === 'gitleaks' ? parseGitleaks(r.stdout, onSecret) : [...parseOsv(r.stdout), ...unreadableFiles(r.stderr)];
     } catch {
       throw new Error(`${name} returned a report that could not be read`);
     }

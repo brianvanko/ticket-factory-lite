@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Task } from '../src/config.js';
+import { KnownSecrets, SECRET_MARK } from '../src/util/known-secrets.js';
 import { runFactory } from '../src/factory.js';
 import { dockerScan, newFindings, parseGitleaks, parseOsv, SCANNER_IMAGES, scanTree, type ScanRequest, type ScanRunner } from '../src/verification/scanners.js';
 import { cleanupTemps, FakeAgent, FakeHost, makeFactory, makeRemote, tempDir } from './helpers.js';
@@ -63,6 +64,67 @@ describe('secret and dependency scanning of the change', () => {
     expect(r.report.status).toBe('verification_failed');
     expect(existsSync(join(r.artifacts, 'change.diff'))).toBe(false);
     expect(readFileSync(join(r.artifacts, 'report.json'), 'utf8')).not.toContain('hunter-two');
+  });
+
+  it('redacts a found secret from the agent log, other artifacts and everything the run says, after a repair', async () => {
+    // Split so that no pattern of `scrub` or of the factory's own screen knows the shape: only the scanner does.
+    const secret = 'qZ7-unshaped value/9f3K';
+    const remote = makeRemote(['main'], { 'app.txt': 'broken\n' });
+    const logged: string[] = [];
+    const agent = new FakeAgent((cwd, round, req) => {
+      writeFileSync(join(cwd, 'app.txt'), round === 0 ? `fixed\nSECRET:${secret}\n` : 'fixed\n');
+      mkdirSync(dirname(req.logFile), { recursive: true });
+      writeFileSync(req.logFile, `${JSON.stringify({ input: JSON.stringify({ content: secret }) })}\n`);
+      writeFileSync(join(dirname(req.logFile), 'trace.bin'), `\0${secret}`);
+      writeFileSync(join(dirname(req.logFile), 'no-extension'), secret);
+      return { resultText: `I wrote ${secret} there.` };
+    });
+    const host = new FakeHost();
+    const artifacts = join(tempDir(), 'a');
+    const out = await runFactory({ task: TASK, repo: 'app', artifactsDir: artifacts }, { config: makeFactory(remote.url, { profile: PROFILE }), agent, codeHost: host, scan: fake(), log: (m) => logged.push(m) });
+    expect(out.report.status).toBe('succeeded');
+    const files = (readdirSync(artifacts, { recursive: true }) as string[]).filter((f) => statSync(join(artifacts, f)).isFile());
+    expect(files.length).toBeGreaterThan(4);
+    for (const f of files) expect(readFileSync(join(artifacts, f), 'utf8'), f).not.toContain(secret);
+    expect(files).not.toContain(join('round-0', 'logs', 'trace.bin'));
+    expect(readFileSync(join(artifacts, 'round-0', 'logs', 'agent.jsonl'), 'utf8')).toContain(SECRET_MARK);
+    expect(JSON.stringify([out.report, logged, host.opened])).not.toContain(secret);
+  });
+
+  it('redacts a secret even when the other scanner then fails, and where a text was cut inside it', async () => {
+    const secret = 'qZ7-unshaped value/9f3K';
+    const remote = makeRemote(['main'], { 'app.txt': 'broken\n' });
+    const artifacts = join(tempDir(), 'a');
+    const agent = new FakeAgent((cwd, _round, req) => {
+      writeFileSync(join(cwd, 'app.txt'), `fixed\nSECRET:${secret}\n`);
+      mkdirSync(dirname(req.logFile), { recursive: true });
+      writeFileSync(req.logFile, secret);
+      return { resultText: `${'x'.repeat(3988)}${secret}` };
+    });
+    const scan: ScanRunner = async (req) => (req.image === SCANNER_IMAGES.osv && readFileSync(join(req.dir, 'src', 'app.txt'), 'utf8').includes('SECRET') ? { code: 125, stdout: '', stderr: '', durationMs: 1, timedOut: false } : fake()(req));
+    const out = await runFactory({ task: TASK, repo: 'app', artifactsDir: artifacts }, { config: makeFactory(remote.url, { profile: PROFILE }), agent, codeHost: new FakeHost(), scan });
+    expect(out.report.status).toBe('infra_error');
+    expect(readFileSync(join(artifacts, 'round-0', 'logs', 'agent.jsonl'), 'utf8')).toBe(SECRET_MARK);
+    for (const f of ['report.json', 'report.md']) expect(readFileSync(join(artifacts, f), 'utf8')).not.toContain(secret.slice(0, 10));
+  });
+
+  it('redacts each line of a key, its escaped forms, a file name and a link that carry a value', () => {
+    const secrets = new KnownSecrets();
+    const key = '-----BEGIN X-----\nMIIabcdefghij0123\nklmnopqrstuv4567\n-----END X-----';
+    secrets.add(key);
+    secrets.add('tok/en value+1');
+    const dir = tempDir();
+    writeFileSync(join(dir, 'diff'), '+MIIabcdefghij0123\n+klmnopqrstuv4567\n');
+    writeFileSync(join(dir, 'forms'), [JSON.stringify(key), encodeURIComponent('tok/en value+1'), Buffer.from('tok/en value+1').toString('base64')].join('\n'));
+    symlinkSync('MIIabcdefghij0123', join(dir, 'link'));
+    writeFileSync(join(dir, 'unreadable'), 'tok/en value+1', { mode: 0 });
+    writeFileSync(join(dir, 'a-MIIabcdefghij0123'), '');
+    // The link and the file that cannot be read.
+    expect(secrets.tree(dir)).toBe(2);
+    expect(readFileSync(join(dir, 'diff'), 'utf8')).toBe(`+${SECRET_MARK}\n+${SECRET_MARK}\n`);
+    expect(readFileSync(join(dir, 'forms'), 'utf8')).not.toMatch(/MIIabc|tok|dG9r/);
+    expect(readdirSync(dir).join()).not.toContain('MIIabc');
+    expect(secrets.deep({ a: ['x tok/en value+1'] })).toEqual({ a: [`x ${SECRET_MARK}`] });
   });
 
   it('a scanner that cannot run is never a pass, and nothing is repaired', async () => {

@@ -1,18 +1,20 @@
 // Tests against a real Docker daemon. They build and pull images, so they run only when asked for:
 //   TFL_DOCKER_TESTS=1 npx vitest run tests/docker.test.ts
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { CODER_DENIED, CODER_TOOLS } from '../src/claude.js';
-import type { Profile } from '../src/config.js';
+import { parseProfile, type Profile } from '../src/config.js';
+import { runMutation } from '../src/verification/mutation.js';
+import { runFactory } from '../src/factory.js';
 import { DockerClaude } from '../src/sandbox.js';
 import { runOverlay } from '../src/verification/acceptance.js';
 import { DockerBench } from '../src/verification/bench.js';
 import { runJourneySet, startApp } from '../src/verification/browser.js';
 import { runVerification } from '../src/verification/runner.js';
-import { cleanupTemps, REPO_ROOT, tempDir } from './helpers.js';
+import { cleanupTemps, FakeAgent, FakeHost, makeFactory, makeRemote, REPO_ROOT, tempDir } from './helpers.js';
 
 const enabled = process.env.TFL_DOCKER_TESTS === '1' && spawnSync('docker', ['info'], { stdio: 'ignore' }).status === 0;
 const docker = (...args: string[]): string => execFileSync('docker', args, { encoding: 'utf8' }).trim();
@@ -170,5 +172,73 @@ const reach = (url, opts) => fetch(url, { signal: AbortSignal.timeout(4000), ...
     sandbox = null;
     expect(docker('ps', '-a', '--filter', `name=${id}`, '--format', '{{.Names}}')).toBe('');
     expect(docker('network', 'ls', '--filter', `name=${id}`, '--format', '{{.Name}}')).toBe('');
+  }, 600_000);
+});
+
+describe.skipIf(!enabled)('mutation testing in a container (real Docker, real StrykerJS)', () => {
+  const image = process.env.TFL_VERIFY_IMAGE ?? 'tfl-verify:1';
+  const project = (test: string): string => {
+    const dir = tempDir();
+    mkdirSync(join(dir, 'src/[id]'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'm', type: 'module', scripts: { test } }));
+    writeFileSync(join(dir, 'tsconfig.json'), '{ "compilerOptions": { "strict": true } }');
+    writeFileSync(join(dir, 'src/a.ts'), 'export const add = (a: number, b: number): number => a + b;\nexport const big = (a: number): boolean => a > 10;\n');
+    writeFileSync(join(dir, 'src/[id]/b.js'), 'export const sub = (a, b) => a - b;\n');
+    writeFileSync(join(dir, 'a.test.mjs'), "import { test } from 'node:test';\nimport assert from 'node:assert';\nimport { add, big } from './src/a.ts';\ntest('a', () => { assert.equal(add(1, 2), 3); assert.equal(big(20), true); });\n");
+    // Were any of these loaded, the run would mutate nothing or fail.
+    writeFileSync(join(dir, 'stryker.config.json'), '{ "mutate": ["nothing"], "commandRunner": { "command": "false" } }');
+    writeFileSync(join(dir, 'stryker.conf.mjs'), 'throw new Error("loaded");\n');
+    return dir;
+  };
+  const mutate = async (dir: string, minutes: number) => {
+    const profile = parseProfile({ mutation: { enabled: true, timeoutMinutes: minutes } });
+    const bench = new DockerBench(image, dir, {});
+    benches.push(bench);
+    const artifacts = tempDir();
+    return { artifacts, result: await runMutation(bench, profile, { sha: 'abc', targets: { files: ['src/[id]/b.js', 'src/a.ts'], skipped: [] }, artifacts }) };
+  };
+
+  it('mutates the named files with the factory\'s configuration and reports what survived', async () => {
+    const { result, artifacts } = await mutate(project('node --experimental-strip-types --test a.test.mjs'), 3);
+    expect(result.status, `${result.detail}\n${existsSync(join(artifacts, 'mutation/logs/stryker.log')) ? readFileSync(join(artifacts, 'mutation/logs/stryker.log'), 'utf8').slice(-3000) : ''}`).toBe('completed');
+    expect(result.counts!.killed).toBeGreaterThan(0);
+    expect(new Set(result.survivors!.map((s) => s.file))).toEqual(new Set(['src/[id]/b.js', 'src/a.ts']));
+    expect(result.score).toBeGreaterThan(0);
+  }, 600_000);
+
+  it('stops at the time limit', async () => {
+    const started = Date.now();
+    const { result } = await mutate(project('sleep 20 && node --experimental-strip-types --test a.test.mjs'), 0.5);
+    expect(result.status).toBe('timed_out');
+    expect(Date.now() - started).toBeLessThan(120_000);
+  }, 600_000);
+});
+
+describe.skipIf(!enabled)('a whole run with the real scanner and mutation testing (real Docker)', () => {
+  it('takes a found secret out of the artifacts, and reports mutants for the change that passed', async () => {
+    // A shape the real Gitleaks knows and neither `scrub` nor the factory's own screen does. Assembled so this file holds none.
+    const token = ['glpat', 'Zk3q9XvL2mNp8RtY5wBc'].join('-');
+    const remote = makeRemote(['main'], { 'app.js': 'export const add = (a, b) => 0;\n', 'app.test.mjs': "import { test } from 'node:test';\nimport assert from 'node:assert';\nimport { add } from './app.js';\ntest('add', () => assert.equal(add(1, 2), 3));\n", 'package.json': '{ "type": "module" }\n' });
+    const agent = new FakeAgent((cwd, round, req) => {
+      writeFileSync(join(cwd, 'app.js'), `export const add = (a, b) => a + b;\n${round === 0 ? `export const t = '${token}';\n` : ''}`);
+      mkdirSync(dirname(req.logFile), { recursive: true });
+      writeFileSync(req.logFile, `${JSON.stringify({ wrote: token })}\n`);
+      return { resultText: `used ${token}` };
+    });
+    const artifacts = join(tempDir(), 'a');
+    const host = new FakeHost();
+    const config = makeFactory(remote.url, {
+      profile: 'verification:\n  - node --test\nscanners: { gitleaks: true }\nmutation: { enabled: true, command: "node --test", timeoutMinutes: 3 }\n',
+      registryExtra: `limits: { baseline: false }\nverification: { mode: docker, image: "${process.env.TFL_VERIFY_IMAGE ?? 'tfl-verify:1'}" }\n`,
+    });
+    const task = { id: 'manual-x', source: 'manual' as const, title: 'add', description: 'add', acceptanceCriteria: [], comments: [], fields: {} };
+    const out = await runFactory({ task, repo: 'app', artifactsDir: artifacts }, { config, agent, codeHost: host });
+    expect(out.report.status, out.report.reason).toBe('succeeded');
+    expect(out.report.rounds[0]!.gates.find((g) => g.name === 'scan')!.status).toBe('failed');
+    expect(out.report.mutation, out.report.mutation?.detail).toMatchObject({ status: 'completed', files: ['app.js'] });
+    expect(out.report.mutation!.counts!.killed).toBeGreaterThan(0);
+    for (const f of readdirSync(artifacts, { recursive: true }) as string[]) if (statSync(join(artifacts, f)).isFile()) expect(readFileSync(join(artifacts, f), 'utf8'), f).not.toContain(token);
+    expect(host.opened[0]!.body).not.toContain(token);
+    expect(readFileSync(join(artifacts, 'round-0/logs/agent.jsonl'), 'utf8')).toContain('[redacted:scanned-secret]');
   }, 600_000);
 });
