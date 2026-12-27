@@ -1,5 +1,6 @@
 // The planning step: a read-only agent run before any code is written. The plan is guidance for the coder and context for
 // the person who reviews the pull request. It is never a gate, and the task text wins where the two disagree.
+import { assetPath } from './util/assets.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -49,7 +50,7 @@ export interface PlanRun {
 }
 
 export async function runPlanner(agent: AgentRunner, root: string, o: { task: Task; cwd: string; model: string; maxTurns: number; timeoutMs: number; maxBudgetUsd?: number; logFile: string; signal?: AbortSignal }): Promise<PlanRun> {
-  const prompt = [readFileSync(join(root, 'agents', 'planner.md'), 'utf8'), ...taskSection(o.task)].join('\n');
+  const prompt = [readFileSync(assetPath(root, 'agents/planner.md'), 'utf8'), ...taskSection(o.task)].join('\n');
   const res = await agent.run({ prompt, cwd: o.cwd, model: o.model, maxTurns: o.maxTurns, timeoutMs: o.timeoutMs, maxBudgetUsd: o.maxBudgetUsd, allowedTools: REVIEWER_TOOLS, disallowedTools: REVIEWER_DENIED, permissionMode: 'dontAsk', jsonSchema: PLAN_JSON_SCHEMA, readOnly: true, logFile: o.logFile, signal: o.signal });
   const costUsd = res.costUsd ?? 0;
   if (!res.ok) return { plan: null, costUsd, problem: `the planner run failed: ${scrub(res.error ?? res.subtype).slice(0, 200)}` };

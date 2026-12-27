@@ -1,6 +1,7 @@
 // Onboarding: looks at a repository and proposes a verification profile for a person to review. Adapted in spirit from
 // ticket-factory src/onboard.ts (MIT). It reads files and runs nothing. It never registers a repository and never writes
 // into `profiles/` or the registry: the proposal goes to stdout or to a file the person names.
+import { assetPath } from './util/assets.js';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
@@ -262,7 +263,7 @@ export function renderCoverage(rows: CoverageRow[]): string {
 /** Runs the onboarding agent in a throwaway copy and returns its proposal in the factory's own shapes, or why there is none. */
 export async function agentProposal(agent: AgentRunner, root: string, dir: string, o: { model: string; maxTurns: number; timeoutMs: number; logFile: string; signal?: AbortSignal }): Promise<{ proposal: AgentProposal | null; costUsd: number; problem?: string }> {
   const skills = installSkills(root, ['create-verification-skill', 'principle-prove-it-works'], dir);
-  const prompt = [readFileSync(join(root, 'agents', 'common.md'), 'utf8'), readFileSync(join(root, 'agents', 'onboarder.md'), 'utf8'), skills.installed.length ? `Skills available in .claude/skills: ${skills.installed.join(', ')}.` : ''].join('\n');
+  const prompt = [readFileSync(assetPath(root, 'agents/common.md'), 'utf8'), readFileSync(assetPath(root, 'agents/onboarder.md'), 'utf8'), skills.installed.length ? `Skills available in .claude/skills: ${skills.installed.join(', ')}.` : ''].join('\n');
   const res = await agent.run({ prompt, cwd: dir, model: o.model, maxTurns: o.maxTurns, timeoutMs: o.timeoutMs, allowedTools: CODER_TOOLS, disallowedTools: CODER_DENIED, permissionMode: 'acceptEdits', jsonSchema: ONBOARD_JSON_SCHEMA, logFile: o.logFile, signal: o.signal });
   const costUsd = res.costUsd ?? 0;
   if (!res.ok) return { proposal: null, costUsd, problem: `the onboarding agent run failed: ${scrub(res.error ?? res.subtype).slice(0, 200)}` };

@@ -1,5 +1,6 @@
 // Independent review: a separate Claude Code run with read-only tools and its own brief. Adapted from ticket-factory
 // src/review/reviewer.ts and src/review/repair.ts (MIT): a review counts only if it cites checks that exist and passed.
+import { assetPath } from '../util/assets.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -114,7 +115,7 @@ export interface ReviewInput {
 const MAX_DIFF = 120_000;
 
 export function reviewPrompt(root: string, input: ReviewInput): string {
-  const brief = readFileSync(join(root, 'agents', 'reviewer.md'), 'utf8');
+  const brief = readFileSync(assetPath(root, 'agents/reviewer.md'), 'utf8');
   const t = input.task;
   const diff = input.diff.length > MAX_DIFF ? `${input.diff.slice(0, MAX_DIFF)}\n\n[diff cut at ${MAX_DIFF} characters; read the changed files in the working directory for the rest]` : input.diff;
   return [

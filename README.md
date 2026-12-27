@@ -291,6 +291,9 @@ setup:
 What this does not cover: a dependency with no public image, such as a sibling service from another repository or a
 paid outside API. Those still need a mock that the repository's own start command brings up.
 
+The registry can live in any folder: pass it with `--config`. Its `profiles/`, `journeys/` and `acceptance/` sit beside
+it. Agent prompts, skills and Docker files are the factory's own unless the same file exists beside the registry.
+
 ### Onboarding a repository
 
 ```sh

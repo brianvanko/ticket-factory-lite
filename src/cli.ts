@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { assetPath } from './util/assets.js';
 import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -80,7 +81,7 @@ const num = (v: string | undefined, name: string): number | undefined => {
 async function ensureImage(tag: string, root: string, name: string, log: (m: string) => void): Promise<void> {
   if ((await run('docker', ['image', 'inspect', tag], { env: planeEnv() })).code === 0) return;
   log(`building the ${name} image (${tag}); this happens once per machine`);
-  const built = await run('docker', ['build', '-q', '-t', tag, '-f', join(root, 'docker', name, 'Dockerfile'), join(root, 'docker', name)], { env: planeEnv({ DOCKER_BUILDKIT: '1' }), timeoutMs: 30 * 60_000 });
+  const built = await run('docker', ['build', '-q', '-t', tag, '-f', assetPath(root, `docker/${name}/Dockerfile`), assetPath(root, `docker/${name}`)], { env: planeEnv({ DOCKER_BUILDKIT: '1' }), timeoutMs: 30 * 60_000 });
   if (built.code !== 0) throw new Error(`could not build ${tag}: ${(built.stderr + built.stdout).trim().slice(-600)}`);
 }
 
