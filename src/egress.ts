@@ -1,6 +1,7 @@
 // The registry allowlist that a container with no route out reaches the package registries through. Moved here from
 // src/sandbox.ts so the verification container can use it too; the agent sandbox's behaviour is unchanged.
 // The allowlist itself is docker/egress/squid.conf: everything it does not list is denied.
+import { assetPath } from './util/assets.js';
 import { join } from 'node:path';
 import { run } from './util/exec.js';
 import { planeEnv } from './util/plane-env.js';
@@ -28,7 +29,7 @@ export function egressRunArgs(o: { root: string; name: string; outNet: string })
     '--memory', '256m',
     // Squid sizes its tables by this limit, and a daemon default can be in the millions.
     '--ulimit', 'nofile=4096:4096',
-    '-v', `${join(o.root, 'docker/egress/squid.conf')}:/etc/squid/squid.conf:ro`,
+    '-v', `${assetPath(o.root, 'docker/egress/squid.conf')}:/etc/squid/squid.conf:ro`,
     // The image's entrypoint script writes to the root filesystem. Squid is started directly, in the foreground.
     '--entrypoint', '/usr/sbin/squid',
     EGRESS_IMAGE, '-N', '-f', '/etc/squid/squid.conf',

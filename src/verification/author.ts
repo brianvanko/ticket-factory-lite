@@ -5,6 +5,7 @@
 //   - the runner's output must show a test that ran and failed: a helper or a file that cannot be loaded is not a check.
 // The coder never sees these files. They are run on every candidate like any other hidden case, and are shown to the
 // person who reviews the pull request once the run is over.
+import { assetPath } from '../util/assets.js';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CODER_DENIED, CODER_TOOLS, type AgentRunner } from '../claude.js';
@@ -97,7 +98,7 @@ export async function authorAcceptance(o: AuthorInput): Promise<AuthorRun> {
   }
   const before = await changedPaths(o.baseGit, dir, o.baseSha);
 
-  const read = (f: string): string => readFileSync(join(o.root, 'agents', f), 'utf8');
+  const read = (f: string): string => readFileSync(assetPath(o.root, `agents/${f}`), 'utf8');
   const prompt = [
     read('common.md'),
     read('acceptance-author.md'),

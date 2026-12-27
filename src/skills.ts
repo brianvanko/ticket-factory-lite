@@ -3,6 +3,7 @@
 // that run when the skill loads), so a skill with such a command is refused and the copy keeps only name and description.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PACKAGE_ROOT } from './util/assets.js';
 
 /** `!` followed by a backtick command, or a fenced block opened with three backticks and `!`. */
 export const INJECTION = /(^|[\s(>])!`[^`\n]+`|^\s*```!/m;
@@ -21,6 +22,10 @@ export function sanitizeSkill(text: string, name: string): { ok: true; text: str
 /** Where a skill lives in the factory repository: `skills/<name>/` or `skills/vendor/<source>/<name>/`. */
 export function findSkill(root: string, name: string): string | null {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) return null;
+  return skillIn(root, name) ?? skillIn(PACKAGE_ROOT, name);
+}
+
+function skillIn(root: string, name: string): string | null {
   const own = join(root, 'skills', name, 'SKILL.md');
   if (existsSync(own)) return own;
   const vendor = join(root, 'skills', 'vendor');

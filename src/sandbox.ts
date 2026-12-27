@@ -2,6 +2,7 @@
 // a read-only root, no capabilities, no Docker socket, no credentials, and no route out except through two sidecars that
 // live as long as the run: a model proxy that holds the model credential (an Anthropic API key, or AWS credentials for
 // Amazon Bedrock), and a registry allowlist.
+import { assetPath } from './util/assets.js';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { buildClaudeArgs, lineCollector, parseStream, toResult, type AgentRunner, type ClaudeRequest, type ClaudeResult } from './claude.js';
@@ -130,7 +131,7 @@ export class DockerClaude implements AgentRunner {
   /** Builds the agent image if missing and starts this run's networks and sidecars. */
   private async ensureInfra(): Promise<void> {
     if ((await this.docker(['image', 'inspect', this.o.image])).code !== 0) {
-      await this.must(['build', '-q', '-t', this.o.image, '-f', join(this.o.root, 'docker/agent/Dockerfile'), join(this.o.root, 'docker/agent')], { DOCKER_BUILDKIT: '1' }, 20 * 60_000);
+      await this.must(['build', '-q', '-t', this.o.image, '-f', assetPath(this.o.root, 'docker/agent/Dockerfile'), assetPath(this.o.root, 'docker/agent')], { DOCKER_BUILDKIT: '1' }, 20 * 60_000);
     }
     // The agents' network is internal: it has no route out. Each sidecar also sits on an ordinary bridge, its own way out.
     await createInternalNetwork(this.net, (args) => this.docker(args));
@@ -145,7 +146,7 @@ export class DockerClaude implements AgentRunner {
       ['run', '-d', '--name', this.proxy, '--network', this.outNet, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
         // By name, so no credential ever appears on a command line.
         ...Object.keys(proxyEnv).flatMap((k) => ['-e', k]),
-        '-v', `${join(this.o.root, 'docker/proxy')}:/proxy:ro`, 'node:22-alpine', 'node', '/proxy/proxy.mjs'],
+        '-v', `${assetPath(this.o.root, 'docker/proxy')}:/proxy:ro`, 'node:22-alpine', 'node', '/proxy/proxy.mjs'],
       proxyEnv,
     );
     await this.must(['network', 'connect', this.net, this.proxy]);

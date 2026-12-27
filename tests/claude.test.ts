@@ -121,10 +121,10 @@ describe('credential separation', () => {
     const s = agentContainerArgs({ name: 'n', image: 'i', memory: '1g', workspace: '/w', readOnly: false, user: '1:1', modelNet: 'net', proxyUrl: 'u', proxyHost: 'proxy', egressUrl: 'http://egress:3128', runToken: 't', claudeArgs: [] }).join(' ');
     for (const [k, v] of Object.entries(egressVariables('http://egress:3128'))) expect(s).toContain(`-e ${k}=${v}`);
     expect(s).toContain('-e NO_PROXY=proxy');
-    const egress = egressRunArgs({ root: '/factory', name: 'run-egress', outNet: 'run-out' });
+    const egress = egressRunArgs({ root: REPO_ROOT, name: 'run-egress', outNet: 'run-out' });
     expect(egress.slice(0, 6)).toEqual(['run', '-d', '--name', 'run-egress', '--network', 'run-out']);
     expect(egress.filter((a) => a === '-v')).toHaveLength(1);
-    expect(egress.join(' ')).toContain('-v /factory/docker/egress/squid.conf:/etc/squid/squid.conf:ro');
+    expect(egress.join(' ')).toContain(`-v ${join(REPO_ROOT, 'docker/egress/squid.conf')}:/etc/squid/squid.conf:ro`);
     expect(egress.join(' ')).not.toMatch(/docker\.sock|--privileged|-e /);
     expect(egress.join(' ')).toMatch(/--user proxy:proxy --read-only .*--cap-drop ALL --security-opt no-new-privileges/);
   });

@@ -1,6 +1,7 @@
 // The engine: one task, one ephemeral run, one verified draft PR, then nothing left behind.
 // It knows the common Task and nothing about where it came from. It holds no model reasoning: models are reached only
 // through AgentRunner. State is in memory and in one temporary folder that is deleted at the end.
+import { assetPath } from './util/assets.js';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ciFeedback, waitForChecks, type Clock } from './ci.js';
@@ -102,7 +103,7 @@ const text = (err: unknown): string => scrub(err instanceof Error ? err.message 
 const MAX_FEEDBACK = 14_000;
 
 function coderPrompt(root: string, task: Task, profile: Profile, skills: string[], round: number, feedback: string, plan: Plan | null, servicesUp: boolean): string {
-  const read = (f: string): string => readFileSync(join(root, 'agents', f), 'utf8');
+  const read = (f: string): string => readFileSync(assetPath(root, `agents/${f}`), 'utf8');
   const commands = [...profile.setup, ...profileCommands(profile).map((c) => c.run)];
   return [
     read('common.md'),
