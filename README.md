@@ -207,6 +207,49 @@ the run.
   file it cannot parse counts as a finding when the change made it so.
 - A new advisory against a package the base already has is not "new". This gate is not an audit of the repository.
 
+**A secret the scanner finds** is also in places the change never reaches, such as the agent's log. From the moment it is
+found, its exact value is replaced with `[redacted:scanned-secret]` in every file under the artifacts folder (whatever
+the file is called), in the report, the pull request, the ticket comment and the factory's own log lines. A binary file
+that holds it is removed. This covers the value as written, inside JSON strings, URL-encoded and base64 on its own, each
+line of a multi-line key, and a copy cut off at the start or end of a text. Values of findings the base commit already had
+are redacted too. It does **not** cover:
+
+- a value inside a compressed file (a Playwright trace, an archive a command keeps) or shown in a screenshot or video;
+- a value split, re-encoded or partly quoted by whatever wrote it;
+- a secret the scanner never saw: the scan did not complete, or the round was refused by the change policy (before the
+  scan) and no later round or the base held the same value;
+- a run killed between an agent's log being written and the scan of that round.
+
+Treat a leaked secret as leaked: rotate it. Without `gitleaks: true`, only the pattern-based redaction applies.
+
+### Mutation testing (report only)
+
+```yaml
+mutation:
+  enabled: true           # off by default
+  command: npm test       # the test command each mutant is judged by
+  timeoutMinutes: 10      # for setup and all mutants together; at most 30
+  maxFiles: 20
+```
+
+When a change has passed every gate, [StrykerJS](https://stryker-mutator.io) 10.2.0 mutates the JavaScript and TypeScript
+files the change added or modified (whole files; not tests, declarations or tool configuration) and the report and pull
+request list the score and up to 30 surviving mutants. **No gate reads it**: a low score, a failure or a timeout changes
+neither the result nor the exit code.
+
+- It runs only with `verification.mode: docker`, in its own container on its own copy of the verified commit, after the
+  gates. In host mode the report says it did not run.
+- The factory writes the Stryker configuration and names it on the command line, so no `stryker.config.*` of the
+  repository is loaded. The test command and the dependencies are still the candidate's code, running in the same
+  container, so **the numbers can be forged by a hostile change**.
+- StrykerJS comes with the verification image. **Rebuild an existing one** (`docker rmi tfl-verify:1`; the next run
+  builds it). A profile with its own `image` needs `@stryker-mutator/core` under `/opt/stryker`, and `ps`.
+- Every mutant runs the whole `command`, two at a time, so a slow suite hits the limit; a run stopped at the limit has no
+  partial score. Starting the container and copying the files in are not interrupted by the limit.
+- The run's own `--timeout` clock stands still meanwhile, so the wall-clock time of a run can exceed it by this much.
+  Keep the sum under the workflow job's limit (120 minutes).
+- It runs once per run, on the first commit that passes: repairs for a red pipeline are not mutated again.
+
 ### Services: databases, caches and the like
 
 An application that needs a database to be tested says so in its profile. The factory starts each service as a
@@ -590,7 +633,7 @@ dependency install scripts, test output, application responses, and the agent's 
 | Credential separation | The agent's environment is an allowlist: model access and nothing else. Git credentials travel only in the environment of the orchestrator's own git calls. Verification commands get an allowlisted environment plus the profile's synthetic values, and a profile value that looks like a real credential is refused. |
 | Protected verification policy | Profiles, journeys and hidden cases live outside the workspace. A change to CI, build, lint, type-check or test-runner configuration, to an existing `package.json` script, a new `pre` or `post` hook of a script, to dependencies, or a deleted test is refused before anything runs. So is a change to `CLAUDE.md`, `CLAUDE.local.md`, `.claude/**` or `.mcp.json` at any depth, which no profile can unprotect. |
 | The patch is data | The agent's work is captured without reading its `.git` folder (no hooks, no filters), after every nested `.git` is deleted (git would otherwise obey one inside a submodule folder), validated, and re-applied to a clean clone. The verified commit object is what gets pushed. |
-| Secret redaction | Added lines are screened for credentials (a hit ends the run). Logs, the report, the PR body and Jira comments are redacted, and the artifacts folder is redacted again before upload. |
+| Secret redaction | Added lines are screened for credentials (a hit ends the run). Logs, the report, the PR body and Jira comments are redacted, and the artifacts folder is redacted again before upload. Values the secret scanner finds are removed exactly (see Secret and dependency scans, and its limits). |
 | Hidden acceptance | Counts and case numbers only reach logs, reports, the PR and the agent |
 | Limits | A turn limit and timeout per agent run, a timeout per command, a deadline for the whole run, an optional budget |
 | Concurrency | One temporary folder and one branch per run; one active run per Jira ticket in Actions |
@@ -671,7 +714,7 @@ src/sources/                  manual.ts, jira.ts
 src/triggers.ts               labelled issues and rework comments: what was asked, and whether they may
 src/ci.ts                     waiting for the pull request's checks
 src/limits.ts                 concurrency cap and monthly limit
-src/verification/             runner, bench, services, journeys, browser, api, acceptance, author, reviewer
+src/verification/             runner, mutation, bench, services, journeys, browser, api, acceptance, author, reviewer
 src/plan.ts                   the planning step
 src/diagram.ts                the diagram in the pull request
 src/report.ts                 report, PR body, ticket comment, redaction of artifacts

@@ -73,6 +73,17 @@ const ProfileSchema = z.object({
   }).strict()).default({}),
   /** Scans of the change. Only findings the base commit did not have fail the run. Needs Docker. Off by default. */
   scanners: z.object({ gitleaks: z.boolean().default(false), osv: z.boolean().default(false) }).strict().prefault({}),
+  /**
+   * StrykerJS on the changed JavaScript and TypeScript files of a change that passed. Report only. Runs only in docker
+   * verification mode. Off by default.
+   */
+  mutation: z.object({
+    enabled: z.boolean().default(false),
+    /** The test command each mutant is judged by. */
+    command: z.string().min(1).default('npm test'),
+    timeoutMinutes: z.number().positive().max(30).default(10),
+    maxFiles: z.number().int().positive().max(100).default(20),
+  }).strict().prefault({}),
   blackbox: z.object({ required: z.boolean().default(false) }).strict().prefault({}),
   acceptance: z.object({ required: z.boolean().default(false) }).strict().prefault({}),
   review: z.object({ required: z.boolean().default(true) }).strict().prefault({}),

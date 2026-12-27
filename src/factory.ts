@@ -15,12 +15,14 @@ import { planForCoder, runPlanner, type Plan } from './plan.js';
 import { isSuccess, renderPrBody, renderTicketComment, writeReport, type GateSummary, type RoundRecord, type RunReport, type RunStatus } from './report.js';
 import { installSkills } from './skills.js';
 import type { Reporter } from './sources/jira.js';
+import { KnownSecrets } from './util/known-secrets.js';
 import { RealCredentialError } from './util/plane-env.js';
 import { scrub } from './util/scrub.js';
 import { acceptanceDirs, mergeSealed, runOverlayGroups, sealedFeedback, stageHiddenJourneys, type OverlayGroup, type OverlayOutcome } from './verification/acceptance.js';
 import { authorAcceptance, publishGenerated, type GeneratedCheck } from './verification/author.js';
 import { DockerBench, HostBench, type Bench } from './verification/bench.js';
 import { interpolate, ServiceSet, serviceVarNames } from './verification/services.js';
+import { mutationTargets, runMutation, type MutationResult } from './verification/mutation.js';
 import { judgeBlackbox, runJourneySet, startApp, type AppState, type JourneySetResult } from './verification/browser.js';
 import { reviewFeedback, runReview } from './verification/reviewer.js';
 import { mandatoryFailures, runSetup, runVerification, type Check } from './verification/runner.js';
@@ -158,7 +160,9 @@ const EXIT: Record<RunStatus, number> = { succeeded: 0, verified_local: 0, dry_r
 export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResult> {
   const { config } = deps;
   const { registry, root } = config;
-  const log = deps.log ?? (() => undefined);
+  // What the secret scanner found. It is taken out of every file kept and every text sent from here on.
+  const secrets = new KnownSecrets();
+  const log = (message: string): void => deps.log?.(secrets.text(message));
   const runId = deps.runId ?? newRunId();
   const started = Date.now();
   const task = opts.task;
@@ -192,8 +196,9 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
   // One clock for the whole run. Every step below is given this signal.
   const deadline = new AbortController();
   const timeoutMs = (opts.timeoutMinutes ?? registry.limits.timeoutMinutes) * 60_000;
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  const remainingMs = (): number => Math.max(1000, started + timeoutMs - Date.now());
+  let endsAt = started + timeoutMs;
+  let timer = setTimeout(() => deadline.abort(), timeoutMs);
+  const remainingMs = (): number => Math.max(1000, endsAt - Date.now());
   const overBudget = (): boolean => budget !== undefined && report.costUsd >= budget;
   const budgetLeft = (): number | undefined => (budget === undefined ? undefined : Math.max(0.01, budget - report.costUsd));
   const UNREPORTED = 'An agent run ended without reporting its cost.';
@@ -385,17 +390,22 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     const scanChange = async (candidate: string): Promise<{ found: Finding[]; secret: boolean }> => {
       const found: Finding[] = [];
       let secret = false;
-      for (const s of scanners) {
-        let before = baseFindings.get(s);
-        if (!before) {
-          const dir = join(runDir!, 'scan-base');
-          await cloneAt(baseGit, baseSha, dir);
-          before = await scanTree(s, dir, deps.scan ?? dockerScan, deadline.signal);
-          baseFindings.set(s, before);
+      try {
+        for (const s of scanners) {
+          let before = baseFindings.get(s);
+          if (!before) {
+            const dir = join(runDir!, 'scan-base');
+            await cloneAt(baseGit, baseSha, dir);
+            before = await scanTree(s, dir, deps.scan ?? dockerScan, deadline.signal, (v) => secrets.add(v));
+            baseFindings.set(s, before);
+          }
+          const fresh = newFindings(before, await scanTree(s, candidate, deps.scan ?? dockerScan, deadline.signal, (v) => secrets.add(v)));
+          if (s === 'gitleaks' && fresh.length > 0) secret = true;
+          found.push(...fresh);
         }
-        const fresh = newFindings(before, await scanTree(s, candidate, deps.scan ?? dockerScan, deadline.signal));
-        if (s === 'gitleaks' && fresh.length > 0) secret = true;
-        found.push(...fresh);
+      } finally {
+        // Even when a later scanner fails: the agent's log of this round is already written.
+        secrets.tree(artifactsDir);
       }
       return { found, secret };
     };
@@ -778,8 +788,13 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     if (touchesUi(last.files)) {
       report.ui = { changed: true, screenshots: shots.map((s) => ({ caption: s.caption, src: s.rel })), ...(shots.length ? {} : { note: last.blackbox?.status === 'not_configured' ? 'the profile defines no application to start' : 'no browser journey covers this repository' }) };
     }
+    if (profile.mutation.enabled && !report.mutation && !deadline.signal.aborted) {
+      log('mutation testing the changed files (report only)');
+      report.mutation = await mutate(profile, rules.testPaths, makeBench, candidate, sha, last.files);
+      log(`mutation testing: ${report.mutation.detail}`);
+    }
     if (opts.localOnly) {
-      prBody = renderPrBody(report);
+      prBody = secrets.text(renderPrBody(secrets.deep(report)));
       finish('verified_local', `Every mandatory gate passed. Local-only: ${branch} was not pushed and no pull request was opened. The change is in change.diff.`);
       return await done();
     }
@@ -805,8 +820,8 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
       }
     }
     if (first) {
-      prBody = renderPrBody(report);
-      const pr = await deps.codeHost!.openDraftPr({ slug: repo.repository, branch, base: base.branch, title: `${task.id}: ${task.title}`, body: prBody });
+      prBody = secrets.text(renderPrBody(secrets.deep(report)));
+      const pr = await deps.codeHost!.openDraftPr({ slug: repo.repository, branch, base: base.branch, title: secrets.text(`${task.id}: ${task.title}`), body: prBody });
       report.pullRequest = { url: pr.url, number: pr.number, base: pr.base, draft: pr.draft };
     }
     const pr = report.pullRequest!;
@@ -854,9 +869,32 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
   /** A comment that cannot be posted is noted, and changes nothing about the result. */
   async function tell(message: string): Promise<void> {
     try {
-      await deps.codeHost?.comment?.(report.repository!.slug, report.pullRequest!.number, message);
+      await deps.codeHost?.comment?.(report.repository!.slug, report.pullRequest!.number, secrets.text(message));
     } catch (err) {
       report.notes.push(`The pull request could not be commented on: ${text(err).slice(0, 160)}`);
+    }
+  }
+
+  /**
+   * On its own copy and its own bench, after every gate has given its verdict. The run's clock stands still meanwhile, so
+   * that it takes no time from anything that follows. It never throws and nothing reads its result.
+   */
+  async function mutate(profile: Profile, testPaths: string[], makeBench: (dir: string) => Bench, candidate: string, sha: string, files: RoundRecord['files']): Promise<MutationResult> {
+    const targets = mutationTargets(files, testPaths, profile.mutation.maxFiles);
+    const before = Date.now();
+    clearTimeout(timer);
+    let bench: Bench | null = null;
+    try {
+      const copy = join(runDir!, 'mutation');
+      await cloneAt(candidate, sha, copy);
+      bench = makeBench(copy);
+      return await runMutation(bench, profile, { sha, targets, artifacts: artifactsDir, signal: deadline.signal });
+    } catch (err) {
+      return { status: 'could_not_run', detail: text(err).slice(0, 300), sha, ...targets };
+    } finally {
+      await bench?.stop().catch(() => undefined);
+      endsAt += Date.now() - before;
+      timer = setTimeout(() => deadline.abort(), remainingMs());
     }
   }
 
@@ -876,11 +914,14 @@ export async function runFactory(opts: RunOptions, deps: Deps): Promise<RunResul
     report.finishedAt = new Date().toISOString();
     // Whatever stopped the run after it pushed, the pull request must not look as if its pipeline had been dealt with.
     if (published && report.ci?.some((c) => c.result === 'failed') && !['succeeded', 'ci_failed', 'ci_unverified'].includes(report.status)) await tell(`Ticket Factory Lite: **pipeline failing**. The repair stopped (${report.status.replace(/_/g, ' ')}); a person needs to take it from here.`);
-    if (reported && deps.reporter) await deps.reporter.finished(isSuccess(report.status), renderTicketComment(report));
+    if (reported && deps.reporter) await deps.reporter.finished(isSuccess(report.status), secrets.text(renderTicketComment(secrets.deep(report))));
     // The generated checks are published only now, when no agent can act on them any more.
     if (runDir) publishGenerated(generated, artifactsDir);
-    writeReport(artifactsDir, report, { patch: patchText, prBody });
-    log(`${report.status}: ${report.reason}`);
-    return { report, artifactsDir, exitCode: EXIT[report.status] };
+    const removed = secrets.tree(artifactsDir);
+    if (removed > 0) report.notes.push(`${removed} file(s) were removed from the artifacts: they held a secret the scanner found and could not be rewritten.`);
+    const safe = secrets.deep(report);
+    writeReport(artifactsDir, safe, { patch: patchText === undefined ? undefined : secrets.text(patchText), prBody, secrets });
+    log(`${safe.status}: ${safe.reason}`);
+    return { report: safe, artifactsDir, exitCode: EXIT[safe.status] };
   }
 }

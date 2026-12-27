@@ -123,3 +123,13 @@ paths in text that leaves the machine.
   MySQL, first time.
 - Found and fixed on the way: tests run with `tsx --test` were not recognised as Node's test runner, so a passing
   agent-written acceptance check was reported as failed.
+
+## Redaction of scanned secrets and mutation testing
+
+Run on macOS with Docker 29.2.0.
+
+- `npm run verify`: see the run in the commit that added this section (scripted agent, fake scanner and fake container).
+- `TFL_DOCKER_TESTS=1 npx vitest run tests/docker.test.ts tests/docker-network.test.ts tests/scanners.test.ts tests/services.test.ts`
+  with `tfl-verify:1` built from this Dockerfile: 29 passed, including a whole run with the real Gitleaks image and real
+  StrykerJS, a TypeScript and a `[id]` path, candidate Stryker files that are not loaded, and the time limit.
+- Not tested: a real model, a GitHub Actions run, a mutation run on a large real repository or one with services or pnpm.

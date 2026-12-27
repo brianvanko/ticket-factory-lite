@@ -16,6 +16,11 @@ RUN npm init -y >/dev/null \
  && npm install --no-audit --no-fund playwright-core@1.65.2 ajv@8.17.1 yaml@2.6.0 \
  && npx playwright-core install --only-shell chromium \
  && npm cache clean --force && rm -rf /root/.npm /tmp/* && chmod -R a+rX /ms-playwright
+# StrykerJS, for the report-only mutation testing a profile can switch on. Apart from the runner, owned by root.
+# It ends a test run's processes with `ps`, which the slim base image does not have.
+RUN apt-get update && apt-get install -y --no-install-recommends procps && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /opt/stryker && cd /opt/stryker && npm init -y >/dev/null \
+ && npm install --no-audit --no-fund @stryker-mutator/core@10.2.0 && npm cache clean --force && rm -rf /root/.npm /tmp/*
 RUN mkdir -p /work && chown node:node /work
 USER node
 WORKDIR /work
